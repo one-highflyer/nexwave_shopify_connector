@@ -10,6 +10,7 @@ import json
 import frappe
 from frappe import _
 from frappe.model.document import Document
+from shopify.api_version import ApiVersion, Release
 from shopify.resources import Webhook
 from shopify.session import Session
 
@@ -45,6 +46,18 @@ WEBHOOK_EVENT_FLAGS = {
 	"orders/fulfilled": "enable_webhook_fulfillment",
 	"orders/partially_fulfilled": "enable_webhook_fulfillment",
 }
+
+
+def register_shopify_api_version(api_version: str) -> None:
+	"""Make the requested version available to the installed Shopify SDK."""
+	if not ApiVersion.versions:
+		ApiVersion.define_known_versions()
+
+	if api_version not in ApiVersion.versions:
+		if api_version == "unstable":
+			ApiVersion.define_known_versions()
+		else:
+			ApiVersion.define_version(Release(api_version))
 
 
 def shopify_session(shopify_store: str | Document | None = None, allow_implicit: bool = False):

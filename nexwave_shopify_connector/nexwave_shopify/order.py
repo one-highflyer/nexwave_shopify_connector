@@ -15,7 +15,10 @@ from shopify.resources import Order
 from shopify.session import Session
 
 from nexwave_shopify_connector.nexwave_shopify.auto_link import auto_link_order_items
-from nexwave_shopify_connector.nexwave_shopify.connection import DEFAULT_API_VERSION
+from nexwave_shopify_connector.nexwave_shopify.connection import (
+	DEFAULT_API_VERSION,
+	register_shopify_api_version,
+)
 from nexwave_shopify_connector.nexwave_shopify.fulfillment import create_delivery_notes_from_fulfillments
 from nexwave_shopify_connector.nexwave_shopify.tax import TaxBuilder, apply_rounding_adjustment
 from nexwave_shopify_connector.nexwave_shopify.utils import create_shopify_log, sanitize_phone_number
@@ -627,6 +630,7 @@ def sync_new_orders(shopify_store: str, from_date=None, to_date=None) -> dict:
 
 	api_version = store.api_version or DEFAULT_API_VERSION
 	auth_details = (store.shop_domain, api_version, store.get_password("access_token"))
+	register_shopify_api_version(api_version)
 
 	with Session.temp(*auth_details):
 		# Build query params
@@ -1819,6 +1823,7 @@ def _fetch_order_transactions(order_id, store) -> list[dict]:
 
 	try:
 		auth_details = (store.shop_domain, api_version, store.get_password("access_token"))
+		register_shopify_api_version(api_version)
 		with Session.temp(*auth_details):
 			txns = Transaction.find(order_id=order_id)
 		result = [t.to_dict() for t in (txns or [])]

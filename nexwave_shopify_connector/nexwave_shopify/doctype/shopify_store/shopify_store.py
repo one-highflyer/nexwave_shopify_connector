@@ -4,7 +4,6 @@
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from shopify.api_version import ApiVersion, Release
 from shopify.collection import PaginatedIterator
 from shopify.resources import CustomCollection, Location, Product, Shop, SmartCollection
 from shopify.session import Session
@@ -14,6 +13,7 @@ from nexwave_shopify_connector.nexwave_shopify.connection import (
 	WEBHOOK_EVENT_FLAGS,
 	WEBHOOK_EVENTS,
 	get_access_token,
+	register_shopify_api_version,
 )
 from nexwave_shopify_connector.nexwave_shopify.oauth import get_callback_url
 from nexwave_shopify_connector.nexwave_shopify.utils import create_shopify_log
@@ -222,14 +222,7 @@ class ShopifyStore(Document):
 
 	def _init_shopify_api_versions(self):
 		"""Register the selected API version with the installed Shopify SDK."""
-		if not ApiVersion.versions:
-			ApiVersion.define_known_versions()
-		api_version = self.api_version or DEFAULT_API_VERSION
-		if api_version == "unstable":
-			if api_version not in ApiVersion.versions:
-				ApiVersion.define_known_versions()
-		elif api_version not in ApiVersion.versions:
-			ApiVersion.define_version(Release(api_version))
+		register_shopify_api_version(self.api_version or DEFAULT_API_VERSION)
 
 	@frappe.whitelist()
 	def test_connection(self):
