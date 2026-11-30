@@ -1,3 +1,10 @@
+## [15.4.2](https://github.com/one-highflyer/nexwave_shopify_connector/compare/v15.4.1...v15.4.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **order:** register Shopify API versions before order requests ([f7bb7de](https://github.com/one-highflyer/nexwave_shopify_connector/commit/f7bb7deb518863f5a1b88d8ddd50d8e2b7ecb8d4))
+
 ## [15.4.1](https://github.com/one-highflyer/nexwave_shopify_connector/compare/v15.4.0...v15.4.1) (2026-11-25)
 
 
