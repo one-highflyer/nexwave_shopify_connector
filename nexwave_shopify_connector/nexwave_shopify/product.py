@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING, Any
 import frappe
 from frappe import _
 from frappe.utils import now_datetime
-from shopify.api_version import ApiVersion
 from shopify.resources import Collect, CustomCollection, Image, Metafield, Product, Variant
 from shopify.session import Session
 
-from nexwave_shopify_connector.nexwave_shopify.connection import DEFAULT_API_VERSION
+from nexwave_shopify_connector.nexwave_shopify.connection import (
+	DEFAULT_API_VERSION,
+	register_shopify_api_version,
+)
 from nexwave_shopify_connector.nexwave_shopify.utils import (
 	create_shopify_log,
 	get_eligible_stores_for_item,
@@ -186,9 +188,6 @@ def sync_item_to_store(item_code: str, store_name: str, force: bool = False):
 		logger.error("Store %s is not enabled or item sync is not enabled", store_name)
 		return
 
-	# Initialize API versions
-	_init_shopify_api_versions()
-
 	# Get auth details
 	api_version = store.api_version or DEFAULT_API_VERSION
 	access_token = store.get_password("access_token")
@@ -212,6 +211,7 @@ def sync_item_to_store(item_code: str, store_name: str, force: bool = False):
 		return
 
 	try:
+		register_shopify_api_version(api_version)
 		with Session.temp(store.shop_domain, api_version, access_token):
 			# Build product payload
 			product_data, variant_data, metafields_data, category_value, collections_field = (
@@ -239,7 +239,7 @@ def sync_item_to_store(item_code: str, store_name: str, force: bool = False):
 				)
 			else:
 				# Create new product
-				logger.info("Creating new product %s, item %s, store %s", item_code, store_name)
+				logger.info("Creating Shopify product for item %s, store %s", item_code, store_name)
 				product = _create_shopify_product(product_data, variant_data, metafields_data)
 
 			# Sync collections if mapping configured
@@ -282,12 +282,6 @@ def sync_item_to_store(item_code: str, store_name: str, force: bool = False):
 		)
 		frappe.db.commit()
 		raise
-
-
-def _init_shopify_api_versions():
-	"""Initialize Shopify API versions if not already loaded."""
-	if not ApiVersion.versions:
-		ApiVersion.fetch_known_versions()
 
 
 def _create_shopify_product(
