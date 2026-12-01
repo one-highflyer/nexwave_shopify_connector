@@ -1,3 +1,10 @@
+## [15.4.3](https://github.com/one-highflyer/nexwave_shopify_connector/compare/v15.4.2...v15.4.3) (2026-12-01)
+
+
+### Bug Fixes
+
+* **product:** register Shopify API version for item sync ([ca4eec8](https://github.com/one-highflyer/nexwave_shopify_connector/commit/ca4eec811d4fddf347266d3cf3a9cf5159b41a8c))
+
 ## [15.4.2](https://github.com/one-highflyer/nexwave_shopify_connector/compare/v15.4.1...v15.4.2) (2026-11-30)
 
 
