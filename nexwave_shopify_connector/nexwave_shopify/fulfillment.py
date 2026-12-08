@@ -3,7 +3,7 @@
 
 import frappe
 from frappe import _
-from frappe.utils import cstr, flt
+from frappe.utils import cint, cstr, flt
 
 from nexwave_shopify_connector.nexwave_shopify.fulfillment_adapter import get_fulfillment_adapter
 from nexwave_shopify_connector.nexwave_shopify.utils import create_shopify_log
@@ -466,6 +466,7 @@ def _get_fulfillment_items(
 	"""
 	logger = get_logger()
 	dn_items = []
+	use_variant_selling_uom = cint(store.get("use_variant_selling_uom"))
 
 	# Keep every order row; repeated SKUs can have different quantities and rates.
 	so_items_by_sku = {}
@@ -495,6 +496,11 @@ def _get_fulfillment_items(
 			# Identity survives changed SKUs and out-of-order partial fulfillments.
 			candidates = [so_item_by_id[line_id]]
 		else:
+			if use_variant_selling_uom and len(so_item_by_id) == len(so_items):
+				raise ValueError(
+					f"Shopify fulfillment line '{line_id or '(missing ID)'}' does not match "
+					f"the stored line IDs in Sales Order '{so_name}'."
+				)
 			sku = cstr(f_item.get("sku")).strip()
 			if not sku:
 				sku = cstr(f_item.get("variant_id") or f_item.get("product_id"))
@@ -546,19 +552,29 @@ def _get_fulfillment_items(
 				remaining_by_row[so_item.name] -= pending_qty
 
 		for so_item, allocated_qty in allocations:
-			dn_items.append(
-				{
-					"item_code": so_item.item_code,
-					"item_name": so_item.item_name,
-					"description": so_item.description,
-					"qty": allocated_qty,
-					"rate": so_item.rate,
-					"warehouse": warehouse or store.warehouse,
-					"against_sales_order": so_item.parent,
-					"so_detail": so_item.name,
-					"cost_center": store.cost_center,
-				}
-			)
+			row = {
+				"item_code": so_item.item_code,
+				"item_name": so_item.item_name,
+				"description": so_item.description,
+				"qty": allocated_qty,
+				"rate": so_item.rate,
+				"warehouse": warehouse or store.warehouse,
+				"against_sales_order": so_item.parent,
+				"so_detail": so_item.name,
+				"cost_center": store.cost_center,
+			}
+			if use_variant_selling_uom:
+				row.update(
+					uom=so_item.uom,
+					stock_uom=so_item.stock_uom,
+					conversion_factor=so_item.conversion_factor,
+					price_list_rate=so_item.price_list_rate,
+					discount_percentage=so_item.discount_percentage,
+					discount_amount=so_item.discount_amount,
+					item_tax_template=so_item.item_tax_template,
+					item_tax_rate=so_item.item_tax_rate,
+				)
+			dn_items.append(row)
 
 	return dn_items
 

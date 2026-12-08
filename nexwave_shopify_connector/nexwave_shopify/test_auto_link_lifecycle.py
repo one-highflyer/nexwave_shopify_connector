@@ -19,7 +19,7 @@ from nexwave_shopify_connector.nexwave_shopify._auto_link_test_fixtures import (
 )
 from nexwave_shopify_connector.nexwave_shopify._inventory_test_fixtures import _get_default_warehouse
 from nexwave_shopify_connector.nexwave_shopify.auto_link import auto_link_order_items
-from nexwave_shopify_connector.nexwave_shopify.order import _process_order, process_paid_order
+from nexwave_shopify_connector.nexwave_shopify.order import _process_order, cancel_order, process_paid_order
 
 test_dependencies = ["Company", "Customer", "Warehouse", "Item"]
 INVENTORY_JOB = "nexwave_shopify_connector.nexwave_shopify.inventory.sync_items_inventory"
@@ -195,6 +195,44 @@ class TestAutoLinkLifecycle(FrappeTestCase):
 			process_paid_order(payload, shopify_store=self.store.name)
 		self.assert_committed_inventory_job(order_name)
 
+	def test_pack_paid_before_create_and_replays_after_cancellation(self):
+		frappe.db.set_value(
+			"Shopify Store",
+			self.store.name,
+			{
+				"use_variant_selling_uom": 1,
+				"auto_link_items_by_sku": 0,
+				"enable_inventory_sync": 0,
+				"enable_webhook_orders_create": 1,
+			},
+		)
+		self.store.reload()
+		# The shared fixture skips Item validation, which normally adds the stock UOM.
+		self.item = frappe.get_doc("Item", self.item.name).save()
+		make_mapping(self.item, self.store, selling_uom=self.item.stock_uom)
+		self.prepare_stock()
+		paid = self.payload()
+		create = {**paid, "financial_status": "pending"}
+		process_paid_order(paid, shopify_store=self.store.name)
+		filters = {"shopify_store": self.store.name, "shopify_order_id": paid["id"]}
+		name = frappe.db.get_value("Sales Order", filters)
+		self.assertTrue(name)
+		self.assertEqual(frappe.db.get_value("Sales Order", name, "docstatus"), 1)
+		self.assertIsNone(_process_order(create, self.store))
+		cancel_order({"id": paid["id"], "financial_status": "voided"}, shopify_store=self.store.name)
+		process_paid_order(paid, shopify_store=self.store.name)
+		self.assertIsNone(_process_order(create, self.store))
+		self.assertEqual(frappe.db.count("Sales Order", filters), 1)
+		self.assertEqual(frappe.db.get_value("Sales Order", name, "docstatus"), 2)
+		frappe.db.set_value("Shopify Store", self.store.name, "enable_webhook_orders_create", 0)
+		other_order = self.payload()
+		process_paid_order(other_order, shopify_store=self.store.name)
+		self.assertFalse(
+			frappe.db.exists(
+				"Sales Order", {"shopify_store": self.store.name, "shopify_order_id": other_order["id"]}
+			)
+		)
+
 	def test_ownership_check_sees_variant_reassigned_after_transaction_snapshot(self):
 		other_item = self.new_item()
 		owner_row = make_mapping(other_item, self.store, shopify_variant_id="602")
@@ -227,7 +265,16 @@ class TestAutoLinkLifecycle(FrappeTestCase):
 				"602",
 			)
 			with patch("frappe.enqueue") as enqueue:
-				linked = auto_link_order_items({"line_items": [make_payload(self.item)]}, self.store, order)
+				payload = {"line_items": [make_payload(self.item)]}
+				try:
+					linked = auto_link_order_items(payload, self.store, order)
+				except frappe.QueryDeadlockError as error:
+					# With InnoDB snapshot isolation, a locking read of a changed row
+					# aborts the transaction with ER_CHECKREAD. Retry from a fresh snapshot.
+					if getattr(error.__cause__, "args", ())[:1] != (1020,):
+						raise
+					frappe.db.rollback()
+					linked = auto_link_order_items(payload, self.store, order)
 				self.assertEqual(linked, [])
 				frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- execute any wrongly registered callbacks in the regression
 				enqueue.assert_not_called()

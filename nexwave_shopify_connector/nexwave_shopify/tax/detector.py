@@ -33,6 +33,7 @@ class TaxDetector:
 		self.store = store
 		self.logger = get_logger()
 		self._zero_rated_skus: set[str] = set()
+		self._zero_rated_lines: dict[str, str] = {}
 		self._item_tax_rates: dict[str, dict] = {}  # sku -> {account: rate}
 		self._detect_zero_rated()
 
@@ -51,6 +52,10 @@ class TaxDetector:
 	def get_zero_rated_skus(self) -> set[str]:
 		"""Get set of zero-rated item SKUs."""
 		return self._zero_rated_skus.copy()
+
+	def get_zero_rated_sku_for_line(self, line_id: str) -> str | None:
+		"""Look up an exempt order line even if other lines have the same SKU."""
+		return self._zero_rated_lines.get(line_id)
 
 	def get_item_tax_rate_json(self, sku: str) -> str | None:
 		"""
@@ -143,6 +148,8 @@ class TaxDetector:
 
 			if is_zero_rated:
 				self._zero_rated_skus.add(sku)
+				if line_item.get("id"):
+					self._zero_rated_lines[cstr(line_item["id"])] = sku
 				# Build item_tax_rate JSON with 0% rate
 				if tax_account:
 					self._item_tax_rates[sku] = {tax_account: 0}

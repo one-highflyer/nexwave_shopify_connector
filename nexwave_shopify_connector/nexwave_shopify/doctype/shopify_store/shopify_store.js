@@ -95,25 +95,27 @@ frappe.ui.form.on("Shopify Store", {
 				__("Actions")
 			);
 
-			frm.add_custom_button(
-				__("Fetch Products & Map by SKU"),
-				function () {
-					frappe.confirm(
-						__(
-							"This will fetch all products from Shopify and create Item Shopify Store mappings for items with matching SKUs. You will be notified when the job completes. Continue?"
-						),
-						function () {
-							frm.call({
-								method: "fetch_products_and_map_by_sku",
-								doc: frm.doc,
-								freeze: true,
-								freeze_message: __("Queuing SKU mapping job..."),
-							});
-						}
-					);
-				},
-				__("Actions")
-			);
+			if (!frm.doc.use_variant_selling_uom) {
+				frm.add_custom_button(
+					__("Fetch Products & Map by SKU"),
+					function () {
+						frappe.confirm(
+							__(
+								"This will fetch all products from Shopify and create Item Shopify Store mappings for items with matching SKUs. You will be notified when the job completes. Continue?"
+							),
+							function () {
+								frm.call({
+									method: "fetch_products_and_map_by_sku",
+									doc: frm.doc,
+									freeze: true,
+									freeze_message: __("Queuing SKU mapping job..."),
+								});
+							}
+						);
+					},
+					__("Actions")
+				);
+			}
 
 			frm.add_custom_button(
 				__("Fetch Shopify Collections"),
@@ -230,7 +232,7 @@ frappe.ui.form.on("Shopify Store", {
 			);
 
 			// Sync buttons - only show when relevant settings are enabled
-			if (frm.doc.enabled && frm.doc.enable_item_sync) {
+			if (frm.doc.enabled && frm.doc.enable_item_sync && !frm.doc.use_variant_selling_uom) {
 				frm.add_custom_button(
 					__("Sync All Items"),
 					function () {

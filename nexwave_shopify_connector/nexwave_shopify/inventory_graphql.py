@@ -57,10 +57,11 @@ INVENTORY_SET_MUTATION = _build_inventory_set_mutation(idempotent=False)
 IDEMPOTENT_INVENTORY_SET_MUTATION = _build_inventory_set_mutation(idempotent=True)
 
 VARIANT_NODES_QUERY = """
-query variantInventoryItems($ids: [ID!]!) {
+query variantInventoryItems($ids: [ID!]!, $includeProduct: Boolean! = false) {
   nodes(ids: $ids) {
     ... on ProductVariant {
       id
+      product @include(if: $includeProduct) { id }
       inventoryItem {
         id
         tracked
@@ -432,12 +433,15 @@ def set_inventory_batch(
 def fetch_inventory_item_ids(
 	variant_ids: list[str],
 	logger=None,
+	*,
+	include_product: bool = False,
 ) -> dict[str, dict]:
 	"""
 	Fetch inventory_item_id and tracked flag for up to 250 variants.
 
 	Args:
 		variant_ids: Numeric variant IDs (strings).
+		include_product: Include the parent product ID for selling-UOM mappings.
 
 	Returns:
 		Dict mapping numeric variant_id -> {
@@ -461,7 +465,10 @@ def fetch_inventory_item_ids(
 		)
 
 	gids = [f"gid://shopify/ProductVariant/{vid}" for vid in variant_ids]
-	response = execute_graphql(VARIANT_NODES_QUERY, {"ids": gids})
+	variables = {"ids": gids}
+	if include_product:
+		variables["includeProduct"] = True
+	response = execute_graphql(VARIANT_NODES_QUERY, variables)
 
 	data = response.get("data") if isinstance(response, dict) else None
 	nodes = data.get("nodes") if isinstance(data, dict) else None
@@ -497,6 +504,13 @@ def fetch_inventory_item_ids(
 			"inventory_item_id": inventory_item_id,
 			"tracked": bool(inventory_item.get("tracked")) if inventory_item else False,
 		}
+		if include_product:
+			product = node.get("product")
+			gid = product.get("id") if isinstance(product, dict) else None
+			prefix = "gid://shopify/Product/"
+			result[variant_id]["product_id"] = (
+				gid[len(prefix) :] if isinstance(gid, str) and gid.startswith(prefix) else None
+			)
 
 	if logger:
 		missing = [vid for vid in variant_ids if vid not in result]

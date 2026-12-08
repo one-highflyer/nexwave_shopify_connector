@@ -21,7 +21,7 @@ from nexwave_shopify_connector.nexwave_shopify.fulfillment import (
 	_get_fulfillment_items,
 	create_delivery_notes_from_fulfillments,
 )
-from nexwave_shopify_connector.nexwave_shopify.order import _create_sales_order
+from nexwave_shopify_connector.nexwave_shopify.order import _create_sales_invoice, _create_sales_order
 
 test_dependencies = ["Company", "Customer", "Warehouse", "Item"]
 
@@ -134,6 +134,26 @@ class TestFulfillmentAllocation(FrappeTestCase):
 				self.assertEqual(items[0]["so_detail"], so.items[0].name)
 				self.assertEqual(items[0]["rate"], 75)
 
+	def test_sku_store_leaves_delivery_defaults_to_erpnext(self):
+		self.assertFalse(self.store.use_variant_selling_uom)
+		so = create_fulfillment_test_order()
+		rows = self.get_items(so, [{"sku": TEST_ITEM, "quantity": 1}])
+		self.assertEqual(len(rows), 1)
+		self.assertEqual(rows[0]["rate"], so.items[0].rate)
+		self.assertFalse(
+			rows[0].keys()
+			& {
+				"uom",
+				"stock_uom",
+				"conversion_factor",
+				"price_list_rate",
+				"discount_percentage",
+				"discount_amount",
+				"item_tax_template",
+				"item_tax_rate",
+			}
+		)
+
 	def test_unknown_or_missing_id_cannot_use_known_id_rows(self):
 		so = create_fulfillment_test_order([{"qty": 2, "rate": 75, "shopify_line_item_id": "102"}])
 		for line_id in (999, None):
@@ -148,10 +168,12 @@ class TestFulfillmentAllocation(FrappeTestCase):
 				{"qty": 3, "rate": 75},
 			]
 		)
-		for line_id in (999, None):
-			with self.subTest(line_id=line_id):
-				items = self.get_items(so, [{"id": line_id, "sku": TEST_ITEM, "quantity": 1}])
-				self.assertEqual(items[0]["so_detail"], so.items[1].name)
+		for pack_mode in (0, 1):
+			self.store.use_variant_selling_uom = pack_mode
+			for line_id in (999, None):
+				with self.subTest(pack_mode=pack_mode, line_id=line_id):
+					items = self.get_items(so, [{"id": line_id, "sku": TEST_ITEM, "quantity": 1}])
+					self.assertEqual(items[0]["so_detail"], so.items[1].name)
 
 	def test_exact_exhausted_row_does_not_spill_into_other_row(self):
 		self.store.auto_fulfill_remaining_qty = 1
@@ -217,6 +239,58 @@ class TestFulfillmentAllocation(FrappeTestCase):
 			[{"id": 101, "sku": TEST_ITEM, "quantity": 1}, {"id": 101, "sku": TEST_ITEM, "quantity": 5}],
 		)[0]
 		self.assert_allocations(dn, so, [2])
+
+	def test_variant_order_preserves_discounted_pack_on_invoice_and_partial_delivery(self):
+		self.store.use_variant_selling_uom = 1
+		item = create_fulfillment_stock_item()
+		item.append("uoms", {"uom": "Box", "conversion_factor": 3})
+		for variant, unit in (("35111", "Box"), ("35112", item.stock_uom)):
+			item.append(
+				"shopify_stores",
+				{
+					"shopify_store": self.store.name,
+					"shopify_product_id": "3511",
+					"shopify_variant_id": variant,
+					"selling_uom": unit,
+					"enabled": 1,
+				},
+			)
+		item.save()
+		order = {
+			"id": frappe.generate_hash(length=12),
+			"created_at": frappe.utils.nowdate(),
+			"currency": frappe.get_cached_value("Company", self.store.company, "default_currency"),
+			"total_price": "31",
+			"line_items": [
+				{
+					"id": 41,
+					"variant_id": 35111,
+					"sku": item.name,
+					"quantity": 2,
+					"price": "15",
+					"discount_allocations": [{"amount": "3"}],
+				},
+				{"id": 42, "variant_id": 35112, "sku": "", "quantity": 1, "price": "4"},
+			],
+		}
+		so = _create_sales_order(order, self.store, "_Test Customer")
+		so.submit()
+		box = so.items[0]
+		self.assertEqual((box.qty, box.uom, box.conversion_factor, box.stock_qty), (2, "Box", 3, 6))
+		self.assertEqual((box.rate, box.shopify_item_discount, box.amount), (13.5, 1.5, 27))
+		self.assertEqual((so.items[1].uom, so.items[1].stock_qty), (item.stock_uom, 1))
+
+		# Later master data edits cannot change the pack already sold.
+		row = next(row for row in item.uoms if row.uom == "Box")
+		row.conversion_factor = 4
+		item.save()
+		invoice = _create_sales_invoice(so.reload(), order, self.store)
+		line = next(row for row in invoice.items if row.so_detail == box.name)
+		self.assertEqual((line.uom, line.qty, line.stock_qty, line.amount), ("Box", 2, 6, 27))
+		dn = self.process(so, [{"id": 41, "sku": "", "quantity": 1}])[0]
+		line = dn.items[0]
+		self.assertEqual((line.uom, line.qty, line.conversion_factor, line.stock_qty), ("Box", 1, 3, 3))
+		self.assertEqual((line.rate, line.so_detail), (13.5, box.name))
 
 	@change_settings("Stock Settings", {"over_delivery_receipt_allowance": 0})
 	def test_default_mode_excess_reaches_native_validation(self):
