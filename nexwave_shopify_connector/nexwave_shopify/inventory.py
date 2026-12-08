@@ -1744,35 +1744,49 @@ def get_items_with_shopify_ids(
 	pack_mode: bool = False,
 ) -> list[dict]:
 	"""Read the inventory mappings. Strict mode counts variant owners across the store before filtering."""
-	params = {"store_name": store_name, "pack_mode": pack_mode}
-	pack_fields = ""
-	if pack_mode:
-		pack_fields = """,
-			iss.selling_uom, item.stock_uom, iss.exclude_from_inventory_sync,
-			COUNT(*) OVER (PARTITION BY iss.shopify_variant_id) AS mapping_count,
-			(SELECT CASE WHEN COUNT(*) = 1 THEN MIN(u.conversion_factor) END
-			 FROM `tabUOM Conversion Detail` u
-			 WHERE u.parenttype = 'Item' AND u.parentfield = 'uoms'
-			 AND u.parent = iss.parent AND u.uom = iss.selling_uom) AS pack_factor
+	codes = tuple(sorted({code for code in item_codes or () if code}))
+	if item_codes is not None and not codes:
+		return []
+	# An unrestricted scan still needs a valid IN operand in each parameterized query.
+	params = {"store": store_name, "all_items": item_codes is None, "codes": codes or ("",)}
+	if not pack_mode:
+		return frappe.db.sql(
+			"""
+			SELECT iss.name AS item_shopify_store_name, iss.parent AS item_code,
+				iss.shopify_product_id, iss.shopify_variant_id, iss.shopify_inventory_item_id,
+				iss.shopify_sku, iss.inventory_sync_pending, iss.modified AS mapping_modified
+			FROM `tabItem Shopify Store` iss
+			JOIN `tabItem` item ON item.name = iss.parent
+			WHERE iss.shopify_store = %(store)s AND iss.enabled = 1 AND item.disabled = 0
+				AND NULLIF(iss.shopify_variant_id, '') IS NOT NULL
+				AND (%(all_items)s OR iss.parent IN %(codes)s)
+			""",
+			params,
+			as_dict=True,
+		)
+
+	return frappe.db.sql(
 		"""
-	query = f"""
-		SELECT iss.name AS item_shopify_store_name, iss.parent AS item_code,
-			iss.shopify_product_id, iss.shopify_variant_id, iss.shopify_inventory_item_id,
-			iss.shopify_sku, iss.inventory_sync_pending, iss.modified AS mapping_modified
-			{pack_fields}
-		FROM `tabItem Shopify Store` iss
-		JOIN `tabItem` item ON item.name = iss.parent
-		WHERE iss.shopify_store = %(store_name)s AND iss.enabled = 1
-			AND (NOT %(pack_mode)s OR (iss.parenttype = 'Item' AND iss.parentfield = 'shopify_stores'))
-			AND (%(pack_mode)s OR NULLIF(iss.shopify_variant_id, '') IS NOT NULL)
-			AND item.disabled = 0
-	"""
-	if item_codes is not None:
-		params["item_codes"] = tuple(sorted({code for code in item_codes if code}))
-		if not params["item_codes"]:
-			return []
-		query = f"SELECT * FROM ({query}) AS mappings WHERE item_code IN %(item_codes)s"
-	return frappe.db.sql(query, params, as_dict=True)
+		SELECT * FROM (
+			SELECT iss.name AS item_shopify_store_name, iss.parent AS item_code,
+				iss.shopify_product_id, iss.shopify_variant_id, iss.shopify_inventory_item_id,
+				iss.shopify_sku, iss.inventory_sync_pending, iss.modified AS mapping_modified,
+				iss.selling_uom, item.stock_uom, iss.exclude_from_inventory_sync,
+				COUNT(*) OVER (PARTITION BY iss.shopify_variant_id) AS mapping_count,
+				(SELECT CASE WHEN COUNT(*) = 1 THEN MIN(u.conversion_factor) END
+				 FROM `tabUOM Conversion Detail` u
+				 WHERE u.parenttype = 'Item' AND u.parentfield = 'uoms'
+				 AND u.parent = iss.parent AND u.uom = iss.selling_uom) AS pack_factor
+			FROM `tabItem Shopify Store` iss
+			JOIN `tabItem` item ON item.name = iss.parent
+			WHERE iss.shopify_store = %(store)s AND iss.enabled = 1 AND item.disabled = 0
+				AND iss.parenttype = 'Item' AND iss.parentfield = 'shopify_stores'
+		) AS mappings
+		WHERE %(all_items)s OR item_code IN %(codes)s
+		""",
+		params,
+		as_dict=True,
+	)
 
 
 def get_stock_qty(

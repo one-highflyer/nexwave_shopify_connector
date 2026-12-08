@@ -142,7 +142,7 @@ def sync_item_price_to_shopify(doc, method=None):
 			)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def manual_sync_item_to_shopify(item_code: str):
 	"""
 	Manually trigger sync of item to all configured Shopify stores.

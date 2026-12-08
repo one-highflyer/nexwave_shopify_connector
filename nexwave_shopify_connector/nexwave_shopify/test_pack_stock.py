@@ -22,16 +22,16 @@ class TestPackStock(FrappeTestCase):
 		stock_event = frappe._dict(doctype="Stock Ledger Entry", item_code=item.name)
 		with patch("nexwave_shopify_connector.nexwave_shopify.auto_link._enqueue_inventory_update") as send:
 			try:
-				frappe.db.commit()
+				frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- publish fixtures before exercising transaction hooks
 				send.reset_mock()
 				on_stock_change(stock_event)
 				frappe.db.rollback()
-				frappe.db.commit()
+				frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- verify a rollback discarded the queued work
 				send.assert_not_called()
 				on_stock_change(stock_event)
 				on_stock_change(stock_event)
 				send.assert_not_called()
-				frappe.db.commit()
+				frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- trigger the after-commit inventory callback
 				send.assert_called_once_with(store.name, [item.name], "pack_size_change")
 				self.assertEqual(
 					frappe.db.get_value(active.doctype, active.name, "inventory_sync_pending"), 1
@@ -46,4 +46,4 @@ class TestPackStock(FrappeTestCase):
 				frappe.delete_doc("Item", item.name, force=True)
 				frappe.delete_doc("Shopify Store", store.name, force=True)
 				frappe.delete_doc("Shopify Store", sku_store.name, force=True)
-				frappe.db.commit()
+				frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- clean up committed test fixtures
