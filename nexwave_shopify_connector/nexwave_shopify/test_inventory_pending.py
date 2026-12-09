@@ -3,6 +3,7 @@
 
 """Pending inventory retries use real Frappe data and a fake Shopify boundary."""
 
+import hashlib
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -26,6 +27,7 @@ from nexwave_shopify_connector.nexwave_shopify.inventory import (
 from nexwave_shopify_connector.nexwave_shopify.inventory_graphql import (
 	BatchResult,
 	ShopifyGraphQLError,
+	fetch_inventory_item_ids,
 	set_inventory_batch,
 )
 
@@ -49,7 +51,7 @@ class TestPendingInventorySync(FrappeTestCase):
 			last_inventory_sync=None,
 			inventory_sync_mode="Full Inventory",
 		)
-		self.item = ensure_test_item(self.ITEM_CODE)
+		self.item = self._stock_item(self.ITEM_CODE)
 		frappe.db.delete("Item Shopify Store", {"parent": self.item.name})
 		self.row_name = self._add_mapping(self.item.name, "pending-variant-1")
 		set_bin_qty(self.item.name, self.warehouse, 7)
@@ -79,6 +81,13 @@ class TestPendingInventorySync(FrappeTestCase):
 		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- remove fixtures persisted by inventory job commits
 		super().tearDown()
 
+	def _stock_item(self, item_code):
+		item = ensure_test_item(item_code)
+		# The inventory fixture skips Item validation, which normally adds this row.
+		if not any(row.uom == item.stock_uom for row in item.uoms):
+			item.append("uoms", {"uom": item.stock_uom, "conversion_factor": 1}).db_insert()
+		return item
+
 	def _add_mapping(self, item_code, variant_id, **overrides):
 		item = frappe.get_doc("Item", item_code)
 		row = item.append(
@@ -98,7 +107,11 @@ class TestPendingInventorySync(FrappeTestCase):
 
 	def _fetch_inventory_ids(self, variant_ids, **kwargs):
 		return {
-			variant_id: {"tracked": True, "inventory_item_id": f"inventory-{variant_id}"}
+			variant_id: {
+				"tracked": True,
+				"inventory_item_id": f"inventory-{variant_id}",
+				"product_id": f"product-{variant_id}",
+			}
 			for variant_id in variant_ids
 		}
 
@@ -139,6 +152,223 @@ class TestPendingInventorySync(FrappeTestCase):
 
 	def _noop_response(self):
 		return {"data": {"inventorySetQuantities": {"inventoryAdjustmentGroup": None, "userErrors": []}}}
+
+	def test_empty_queued_job_for_removed_store_is_a_noop(self):
+		stats = sync_items_inventory(frappe.generate_hash(), [])
+		self.assertEqual((stats["synced"], stats["skipped"], stats["errors"]), (0, 0, 0))
+		self.shopify_set.assert_not_called()
+
+	def test_default_store_keeps_existing_cached_mapping_and_stock_units(self):
+		self.assertFalse(self.store.use_variant_selling_uom)
+		frappe.db.set_value(
+			"Item Shopify Store",
+			self.row_name,
+			{
+				"parentfield": "custom_shopify_stores",
+				"shopify_inventory_item_id": "existing-inventory",
+				"inventory_sync_pending": 0,
+			},
+		)
+		stats = sync_items_inventory(self.store.name, [self.item.name])
+		self.assertEqual((stats["synced"], stats["errors"]), (1, 0))
+		self.shopify_fetch.assert_not_called()
+		self.assertEqual(
+			[(row["inventory_item_id"], row["qty"]) for row in self.shopify_set.call_args.args[0]],
+			[("existing-inventory", 7)],
+		)
+
+	def test_pack_availability_uses_each_mapping_factor_on_every_entry_point(self):
+		self._set_store_values(use_variant_selling_uom=1)
+		self.item.append("uoms", {"uom": "Box", "conversion_factor": 6}).db_insert()
+		frappe.db.set_value("Item Shopify Store", self.row_name, "selling_uom", self.item.stock_uom)
+		self._add_mapping(self.item.name, "box-variant", selling_uom="Box")
+		set_bin_qty(self.item.name, self.warehouse, 17)
+		for sync in (
+			lambda: sync_store_inventory(self.store.name, force=True),
+			lambda: sync_single_item_inventory(self.item.name, self.store.name),
+			lambda: sync_items_inventory(self.store.name, [self.item.name]),
+			lambda: sync_changed_bin_inventory(self.store.name, force=True),
+		):
+			frappe.db.set_value("Item Shopify Store", self.row_name, "inventory_sync_pending", 1)
+			self.shopify_set.reset_mock()
+			sync()
+			self.shopify_set.assert_called_once()
+			self.assertEqual(
+				{q["inventory_item_id"]: q["qty"] for q in self.shopify_set.call_args.args[0]},
+				{"inventory-box-variant": 2, "inventory-pending-variant-1": 17},
+			)
+			self.assertEqual(self._pending(), 0)
+
+	def test_pack_order_only_and_untracked_cached_links_do_not_hold_tracked_siblings_pending(self):
+		self._set_store_values(use_variant_selling_uom=1)
+		frappe.db.set_value("Item Shopify Store", self.row_name, "selling_uom", self.item.stock_uom)
+		excluded = self._add_mapping(
+			self.item.name,
+			"excluded",
+			selling_uom=self.item.stock_uom,
+			exclude_from_inventory_sync=1,
+			shopify_inventory_item_id="cached-excluded",
+		)
+		other = self._stock_item(self.OTHER_ITEM_CODE)
+		untracked = self._add_mapping(
+			other.name, "untracked", selling_uom=other.stock_uom, shopify_inventory_item_id="cached-untracked"
+		)
+
+		def fetch(variant_ids, **kwargs):
+			self.assertNotIn("excluded", variant_ids)
+			result = self._fetch_inventory_ids(variant_ids)
+			if "untracked" in result:
+				result["untracked"]["tracked"] = False
+			return result
+
+		self.shopify_fetch.side_effect = fetch
+		stats = sync_items_inventory(self.store.name, [self.item.name, other.name])
+		self.assertEqual((stats["synced"], stats["skipped"], stats["errors"]), (1, 2, 0))
+		self.assertEqual(len(self.shopify_set.call_args.args[0]), 1)
+		self.assertEqual([self._pending(row) for row in (self.row_name, excluded, untracked)], [0, 0, 0])
+
+	def test_pack_job_uses_current_balance_and_serializes_the_push(self):
+		self._set_store_values(use_variant_selling_uom=1)
+		frappe.db.set_value("Item Shopify Store", self.row_name, "selling_uom", self.item.stock_uom)
+		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- publish test setup to the second session
+		bin_name = frappe.db.get_value("Bin", {"item_code": self.item.name, "warehouse": self.warehouse})
+		self.assertEqual(frappe.db.get_value("Bin", bin_name, "actual_qty"), 7)
+		lock = hashlib.sha256(f"shopify-inventory:{frappe.local.site}:{self.store.name}".encode()).hexdigest()
+		other = frappe.db.get_connection()
+		try:
+			with other.cursor() as cursor:
+				cursor.execute("UPDATE `tabBin` SET actual_qty = %s WHERE name = %s", (3, bin_name))
+				other.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- new balance committed after the worker's first read
+
+				def observe_push(quantities, *args, **kwargs):
+					cursor.execute("SELECT GET_LOCK(%s, 0)", (lock,))
+					self.assertEqual(cursor.fetchone()[0], 0)
+					self.assertEqual([q["qty"] for q in quantities], [3])
+					return self._successful_batch(quantities)
+
+				self.shopify_set.side_effect = observe_push
+				stats = sync_items_inventory(self.store.name, [self.item.name])
+				self.assertEqual((stats["synced"], stats["errors"]), (1, 0))
+				cursor.execute("SELECT IS_FREE_LOCK(%s)", (lock,))
+				self.assertEqual(cursor.fetchone()[0], 1)
+		finally:
+			other.close()
+
+	def test_pack_lock_retries_a_snapshot_conflict_before_sending(self):
+		self._set_store_values(use_variant_selling_uom=1)
+		frappe.db.set_value("Item Shopify Store", self.row_name, "selling_uom", self.item.stock_uom)
+		lock_reads = []
+		sql = frappe.db.sql
+
+		def conflict_on_first_lock(query, *args, **kwargs):
+			if isinstance(query, str) and "ORDER BY name FOR UPDATE" in query:
+				lock_reads.append(query)
+				if len(lock_reads) == 1:
+					raise frappe.QueryDeadlockError(1020, "Record has changed since last read")
+			return sql(query, *args, **kwargs)
+
+		with patch.object(frappe.local.db, "sql", side_effect=conflict_on_first_lock):
+			stats = sync_items_inventory(self.store.name, [self.item.name])
+		self.assertEqual((stats["synced"], stats["errors"]), (1, 0))
+		self.assertEqual(len(lock_reads), 2)
+		self.shopify_set.assert_called_once()
+		self.assertEqual(self._pending(), 0)
+
+	def test_pack_changed_during_shopify_lookup_is_omitted_until_recalculated(self):
+		self._set_store_values(use_variant_selling_uom=1)
+		frappe.db.set_value(
+			"Item Shopify Store",
+			self.row_name,
+			{"selling_uom": self.item.stock_uom, "shopify_inventory_item_id": "inventory-pending-variant-1"},
+		)
+
+		def change_while_fetching(variant_ids, **kwargs):
+			connection = frappe.db.get_connection()
+			try:
+				with connection.cursor() as cursor:
+					cursor.execute(
+						"UPDATE `tabItem Shopify Store` SET modified = DATE_ADD(modified, INTERVAL 1 SECOND)"
+						" WHERE name = %s",
+						(self.row_name,),
+					)
+				connection.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- simulate a concurrent change to availability
+			finally:
+				connection.close()
+			return self._fetch_inventory_ids(variant_ids)
+
+		self.shopify_fetch.side_effect = change_while_fetching
+		stats = sync_items_inventory(self.store.name, [self.item.name])
+		self.assertEqual((stats["synced"], stats["errors"]), (0, 1))
+		self.shopify_set.assert_not_called()
+		self.assertEqual(self._pending(), 1)
+		self.shopify_fetch.side_effect = self._fetch_inventory_ids
+		stats = sync_items_inventory(self.store.name, [self.item.name])
+		self.assertEqual((stats["synced"], stats["errors"]), (1, 0))
+		self.assertEqual(self._pending(), 0)
+
+	def test_pack_missing_conversion_and_conflicting_unselected_owner_are_reported(self):
+		self._set_store_values(use_variant_selling_uom=1)
+		stats = sync_items_inventory(self.store.name, [self.item.name])
+		self.assertEqual(stats["errors"], 1)
+		self.shopify_set.assert_not_called()
+		self.assertEqual(self._pending(), 1)
+
+		frappe.db.set_value("Item Shopify Store", self.row_name, "selling_uom", self.item.stock_uom)
+		other = self._stock_item(self.OTHER_ITEM_CODE)
+		self._add_mapping(other.name, "pending-variant-1", selling_uom=other.stock_uom)
+		stats = sync_items_inventory(self.store.name, [self.item.name])
+		self.assertEqual(stats["errors"], 1)
+		self.shopify_set.assert_not_called()
+		self.assertEqual(self._pending(), 1)
+
+	def test_pack_with_missing_variant_id_is_reported_by_changed_bin_sync(self):
+		self._set_store_values(use_variant_selling_uom=1, last_inventory_sync=now_datetime())
+		frappe.db.set_value(
+			"Item Shopify Store",
+			self.row_name,
+			{"selling_uom": self.item.stock_uom, "shopify_variant_id": None},
+		)
+		sync_changed_bin_inventory(self.store.name, force=True)
+		self.assertTrue(
+			frappe.db.exists(
+				"NexWave Shopify Log",
+				{"shopify_store": self.store.name, "status": "Error", "reference_name": self.item.name},
+			)
+		)
+		self.shopify_fetch.assert_not_called()
+		self.assertEqual(self._pending(), 1)
+
+	def test_pack_stock_requires_the_variant_to_belong_to_the_mapped_product(self):
+		self._set_store_values(use_variant_selling_uom=1)
+		frappe.db.set_value(
+			"Item Shopify Store",
+			self.row_name,
+			{
+				"selling_uom": self.item.stock_uom,
+				"shopify_product_id": "101",
+				"shopify_variant_id": "201",
+				"shopify_inventory_item_id": "301",
+			},
+		)
+		self.shopify_fetch.side_effect = fetch_inventory_item_ids
+		node = {
+			"id": "gid://shopify/ProductVariant/201",
+			"product": {"id": "gid://shopify/Product/102"},
+			"inventoryItem": {"id": "gid://shopify/InventoryItem/301", "tracked": True},
+		}
+		with patch(
+			"nexwave_shopify_connector.nexwave_shopify.inventory_graphql.execute_graphql",
+			return_value={"data": {"nodes": [node]}},
+		) as lookup:
+			stats = sync_items_inventory(self.store.name, [self.item.name])
+			self.assertEqual((stats["synced"], stats["errors"]), (0, 1))
+			self.assertTrue(lookup.call_args.args[1]["includeProduct"])
+			self.shopify_set.assert_not_called()
+			self.assertEqual(self._pending(), 1)
+			frappe.db.set_value("Item Shopify Store", self.row_name, "shopify_product_id", "102")
+			stats = sync_items_inventory(self.store.name, [self.item.name])
+			self.assertEqual((stats["synced"], stats["errors"]), (1, 0))
+			self.assertEqual(self._pending(), 0)
 
 	def test_full_sync_clears_pending_on_explicit_noop_at_all_locations(self):
 		second_row = self._add_mapping(self.item.name, "pending-variant-2")

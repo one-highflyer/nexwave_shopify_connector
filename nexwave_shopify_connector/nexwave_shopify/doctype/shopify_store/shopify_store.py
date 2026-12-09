@@ -17,6 +17,7 @@ from nexwave_shopify_connector.nexwave_shopify.connection import (
 )
 from nexwave_shopify_connector.nexwave_shopify.oauth import get_callback_url
 from nexwave_shopify_connector.nexwave_shopify.utils import create_shopify_log
+from nexwave_shopify_connector.nexwave_shopify.variant_mapping import lock_catalogue_store_mode
 from nexwave_shopify_connector.utils.logger import get_logger
 
 
@@ -330,6 +331,8 @@ class ShopifyStore(Document):
 	@frappe.whitelist()
 	def fetch_products_and_map_by_sku(self):
 		"""Enqueue background job to fetch products from Shopify and auto-map by SKU."""
+		if self.get("use_variant_selling_uom"):
+			frappe.throw(_("Link each Shopify variant to its Item and selling UOM for this store."))
 		frappe.enqueue(
 			"nexwave_shopify_connector.nexwave_shopify.doctype.shopify_store.shopify_store._fetch_products_and_map_by_sku_job",
 			queue="long",
@@ -678,6 +681,8 @@ def _fetch_products_and_map_by_sku_job(store_name: str, initiating_user: str | N
 	logger.info("Starting SKU mapping job for store: %s", store_name)
 
 	store = frappe.get_doc("Shopify Store", store_name)
+	if store.get("use_variant_selling_uom"):
+		return
 	frappe.flags.in_sku_mapping = True
 
 	try:
@@ -721,6 +726,10 @@ def _fetch_products_and_map_by_sku_job(store_name: str, initiating_user: str | N
 							)
 							continue
 
+						# The operator can change modes while a large catalogue is being read.
+						# Hold the store lock until this variant's mapping transaction completes.
+						if lock_catalogue_store_mode(store_name):
+							return
 						try:
 							action = _upsert_item_store_mapping(
 								item_code=sku,

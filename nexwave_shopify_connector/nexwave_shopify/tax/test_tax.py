@@ -350,6 +350,31 @@ class TestTaxBuilder(FrappeTestCase):
 		# Clean up test items
 		delete_test_items(cls.TEST_ITEM_CODES, commit=True)
 
+	def test_order_line_id_separates_taxable_and_exempt_packs_with_the_same_sku(self):
+		from nexwave_shopify_connector.nexwave_shopify.tax.builder import TaxBuilder
+
+		store = get_test_store()
+		store.use_variant_selling_uom = 1
+		order = create_test_shopify_order(
+			line_items=[
+				{"id": 51, "sku": "", "variant_id": 21, "taxable": False, "tax_lines": []},
+				{
+					"id": 52,
+					"sku": "",
+					"variant_id": 21,
+					"taxable": True,
+					"tax_lines": [{"title": "GST", "rate": 0.15, "price": "1.5"}],
+				},
+			],
+			shipping_lines=[],
+		)
+		line = {"item_code": "SHARED", "delivery_date": frappe.utils.nowdate()}
+		taxed = {**line, "shopify_line_item_id": "52"}
+		exempt = {**line, "shopify_line_item_id": "51"}
+		TaxBuilder(order, store, [taxed, exempt]).build()
+		self.assertFalse(taxed.get("item_tax_template") or taxed.get("item_tax_rate"))
+		self.assertTrue(exempt.get("item_tax_template") or exempt.get("item_tax_rate"))
+
 	def test_build_with_real_order(self):
 		"""Test TaxBuilder with real order data."""
 		from nexwave_shopify_connector.nexwave_shopify.tax.builder import TaxBuilder
@@ -374,6 +399,20 @@ class TestTaxBuilder(FrappeTestCase):
 		gst_row = tax_rows[0]
 		self.assertEqual(gst_row["charge_type"], "On Net Total")
 		self.assertEqual(gst_row["rate"], 15.0)
+
+	def test_sku_store_uses_item_code_for_tax_even_with_a_saved_line_id(self):
+		from nexwave_shopify_connector.nexwave_shopify.tax.builder import TaxBuilder
+
+		store = get_test_store()
+		self.assertFalse(store.use_variant_selling_uom)
+		order = create_test_shopify_order(line_items=[{"sku": "ZERO-001", "taxable": False}])
+		line = {
+			"item_code": "ZERO-001",
+			"shopify_line_item_id": "51",
+			"delivery_date": frappe.utils.nowdate(),
+		}
+		TaxBuilder(order, store, [line]).build()
+		self.assertTrue(line.get("item_tax_template") or line.get("item_tax_rate"))
 
 	def test_build_large_order_reduces_tax_rows(self):
 		"""

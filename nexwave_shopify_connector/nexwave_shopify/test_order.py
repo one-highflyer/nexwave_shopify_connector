@@ -245,6 +245,23 @@ class TestOrderItemMapping(FrappeTestCase):
 
 		self.assertEqual(items[0]["item_code"], self.item_code)
 
+	def test_pack_order_rejects_unknown_variant_even_when_item_code_matches(self):
+		self.store.use_variant_selling_uom = 1
+		with self.assertRaisesRegex(ValueError, "Map Shopify variant 'unknown'"):
+			self.get_order_items(id=1, sku=self.item_code, variant_id="unknown")
+
+	def test_pack_order_rejects_incomplete_historical_link(self):
+		self.store.use_variant_selling_uom = 1
+		with self.assertRaisesRegex(ValueError, "selling UOM and conversion factor"):
+			self.get_order_items(id=1)
+
+	def test_pack_order_rejects_an_enabled_link_to_a_disabled_item(self):
+		self.store.use_variant_selling_uom = 1
+		frappe.db.set_value("Item", self.item_code, "disabled", 1)
+		self.addCleanup(frappe.db.set_value, "Item", self.item_code, "disabled", 0)
+		with self.assertRaisesRegex(ValueError, "disabled Item"):
+			self.get_order_items(id=1)
+
 	def test_direct_sku_takes_priority_over_variant_mapping(self):
 		direct_item_code = self.TEST_ITEMS[2]
 		ensure_test_item(direct_item_code)

@@ -20,6 +20,7 @@ def auto_link_order_items(order: dict, store, sales_order) -> list[str]:
 	if (
 		not store.enabled
 		or not cint(store.get("auto_link_items_by_sku"))
+		or cint(store.get("use_variant_selling_uom"))
 		or sales_order.docstatus == 2
 		or sales_order.get("shopify_store") != store.name
 	):
@@ -28,7 +29,11 @@ def auto_link_order_items(order: dict, store, sales_order) -> list[str]:
 	# Serialize ownership checks for this store, including different Items
 	# competing for the same variant. Re-read settings under the lock.
 	store = frappe.get_doc("Shopify Store", store.name, for_update=True)
-	if not store.enabled or not cint(store.get("auto_link_items_by_sku")):
+	if (
+		not store.enabled
+		or not cint(store.get("auto_link_items_by_sku"))
+		or store.get("use_variant_selling_uom")
+	):
 		return []
 
 	candidates = {}
@@ -121,8 +126,10 @@ def auto_link_order_items(order: dict, store, sales_order) -> list[str]:
 	return sorted(linked)
 
 
-def queue_auto_link_inventory(store_name: str, item_codes: list[str]) -> None:
-	"""Schedule a targeted update after the mapping and order changes commit."""
+def queue_auto_link_inventory(
+	store_name: str, item_codes: list[str], source: str = "order_auto_link"
+) -> None:
+	"""Schedule a targeted inventory update after the current transaction commits."""
 	item_codes = sorted(set(item_codes))
 	if not item_codes:
 		return
@@ -131,10 +138,10 @@ def queue_auto_link_inventory(store_name: str, item_codes: list[str]) -> None:
 	)
 	if not store or not store.enabled or not store.enable_inventory_sync:
 		return
-	frappe.db.after_commit.add(partial(_enqueue_inventory_update, store_name, item_codes))
+	frappe.db.after_commit.add(partial(_enqueue_inventory_update, store_name, item_codes, source))
 
 
-def _enqueue_inventory_update(store_name: str, item_codes: list[str]) -> None:
+def _enqueue_inventory_update(store_name: str, item_codes: list[str], source: str) -> None:
 	try:
 		store = frappe.db.get_value(
 			"Shopify Store", store_name, ["enabled", "enable_inventory_sync"], as_dict=True
@@ -147,7 +154,7 @@ def _enqueue_inventory_update(store_name: str, item_codes: list[str]) -> None:
 			timeout=300,
 			store_name=store_name,
 			item_codes=item_codes,
-			source="order_auto_link",
+			source=source,
 		)
 	except Exception:
 		# The link has already committed. Its pending flag drives scheduled

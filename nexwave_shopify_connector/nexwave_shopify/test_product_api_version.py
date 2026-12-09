@@ -9,12 +9,15 @@ from shopify import ShopifyResource
 from shopify.api_version import ApiVersion, Release
 from shopify.resources import Product, Variant
 
+from nexwave_shopify_connector.nexwave_shopify._auto_link_test_fixtures import make_item, make_store
 from nexwave_shopify_connector.nexwave_shopify._inventory_test_fixtures import (
-	ensure_test_item,
 	ensure_test_shopify_store,
 )
 from nexwave_shopify_connector.nexwave_shopify.connection import DEFAULT_API_VERSION
-from nexwave_shopify_connector.nexwave_shopify.product import sync_item_to_store
+from nexwave_shopify_connector.nexwave_shopify.product import (
+	_update_item_shopify_store_row,
+	sync_item_to_store,
+)
 from nexwave_shopify_connector.nexwave_shopify.utils import get_item_shopify_store_row
 
 test_dependencies = ["Company"]
@@ -39,7 +42,7 @@ class TestProductApiVersion(FrappeTestCase):
 			enable_item_sync=1,
 			enable_image_sync=0,
 		)
-		item = ensure_test_item(f"Test Item API {expected}")
+		item = make_item()
 
 		def save_product(product):
 			self.assertEqual(Product.get_site(), f"https://{store.shop_domain}/admin/api/{expected}")
@@ -60,3 +63,34 @@ class TestProductApiVersion(FrappeTestCase):
 		mapping = get_item_shopify_store_row(item.reload(), store)
 		self.assertEqual(mapping.shopify_product_id, "101")
 		self.assertEqual(mapping.shopify_variant_id, "102")
+
+
+class TestCatalogueMappingConcurrency(FrappeTestCase):
+	def test_sku_store_keeps_created_product_link_after_concurrent_inventory_sync(self):
+		store, item = make_store(), make_item()
+		original_isolation = frappe.db.sql("SELECT @@tx_isolation")[0][0]
+		frappe.db.sql("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- publish the two fixtures to the inventory connection
+		try:
+			self.assertFalse(frappe.db.get_value("Shopify Store", store.name, "use_variant_selling_uom"))
+			connection = frappe.db.get_connection()
+			try:
+				with connection.cursor() as cursor:
+					cursor.execute(
+						"UPDATE `tabShopify Store` SET last_inventory_sync = NOW() WHERE name = %s",
+						store.name,
+					)
+				connection.commit()
+			finally:
+				connection.close()
+
+			product = frappe._dict(id=101, variants=[frappe._dict(id=102, inventory_item_id=103)])
+			_update_item_shopify_store_row(item, store, product, "catalogue")
+			mapping = get_item_shopify_store_row(item.reload(), store)
+			self.assertEqual((mapping.shopify_product_id, mapping.shopify_variant_id), ("101", "102"))
+		finally:
+			frappe.db.rollback()
+			frappe.db.sql("SET SESSION tx_isolation = %s", (original_isolation,))
+			frappe.delete_doc("Item", item.name, force=True)
+			frappe.delete_doc("Shopify Store", store.name, force=True)
+			frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- remove committed synthetic fixtures

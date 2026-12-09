@@ -28,6 +28,7 @@
   "cost_center",
   "price_list",
   "item_group",
+  "use_variant_selling_uom",
   "section_break_orders",
   "sync_orders",
   "auto_link_items_by_sku",
@@ -228,6 +229,13 @@
    "fieldtype": "Link",
    "label": "Item Group",
    "options": "Item Group"
+  },
+  {
+   "default": "0",
+   "description": "Match each order line by its Shopify variant ID and selling UOM. Shopify manages product details, prices and SKUs for this store.",
+   "fieldname": "use_variant_selling_uom",
+   "fieldtype": "Check",
+   "label": "Use Variant Selling UOMs"
   },
   {
    "fieldname": "section_break_orders",
@@ -591,7 +599,7 @@
    "link_fieldname": "shopify_store"
   }
  ],
- "modified": "2026-11-13 09:13:54.530806",
+ "modified": "2026-12-06 21:47:33.701516",
  "modified_by": "Administrator",
  "module": "NexWave Shopify",
  "name": "Shopify Store",

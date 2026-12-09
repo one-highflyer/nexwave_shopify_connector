@@ -17,7 +17,7 @@ Key features:
 
 import frappe
 from frappe import _
-from frappe.utils import cstr, flt
+from frappe.utils import cint, cstr, flt
 
 from nexwave_shopify_connector.nexwave_shopify.tax.detector import TaxDetector
 from nexwave_shopify_connector.nexwave_shopify.tax.shipping import ShippingTaxHandler
@@ -42,7 +42,10 @@ class TaxBuilder:
 		self.logger = get_logger()
 		self.detector = TaxDetector(order, store)
 		self.tax_rows: list[dict] = []
-		self._sku_to_item_code: dict[str, str] = self._build_sku_lookup()
+		self._use_variant_selling_uom = cint(store.get("use_variant_selling_uom"))
+		self._sku_to_item_code = {}
+		if not self._use_variant_selling_uom or any(not row.get("shopify_line_item_id") for row in items):
+			self._sku_to_item_code = self._build_sku_lookup()
 
 	def build(self) -> list[dict]:
 		"""
@@ -88,7 +91,13 @@ class TaxBuilder:
 		primary_tax_title = self._get_primary_tax_title()
 
 		for item in self.items:
-			sku = self._get_original_sku(item)
+			line_id = item.get("shopify_line_item_id")
+			if self._use_variant_selling_uom and line_id:
+				sku = self.detector.get_zero_rated_sku_for_line(cstr(line_id))
+				if not sku:
+					continue
+			else:
+				sku = self._get_original_sku(item)
 			if not sku:
 				self.logger.warning(
 					"Could not find original Shopify SKU for item %s - skipping tax template application",

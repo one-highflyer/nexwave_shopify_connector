@@ -1,6 +1,8 @@
 # Copyright (c) 2024, HighFlyer and contributors
 # For license information, please see license.txt
 
+import hashlib
+from contextlib import contextmanager
 from decimal import Decimal
 from typing import Optional
 
@@ -22,6 +24,7 @@ from nexwave_shopify_connector.nexwave_shopify.connection import (
 from nexwave_shopify_connector.nexwave_shopify.fulfillment import create_delivery_notes_from_fulfillments
 from nexwave_shopify_connector.nexwave_shopify.tax import TaxBuilder, apply_rounding_adjustment
 from nexwave_shopify_connector.nexwave_shopify.utils import create_shopify_log, sanitize_phone_number
+from nexwave_shopify_connector.nexwave_shopify.variant_mapping import valid_pack_factor
 from nexwave_shopify_connector.utils.logger import get_logger
 
 
@@ -34,7 +37,30 @@ class ShopifyTransactionFetchError(Exception):
 # =============================================================================
 
 
+@contextmanager
+def _pack_order_lock(order, store):
+	"""Serialize updates to one remote order across the handler's phased commits."""
+	if not cint(store.get("use_variant_selling_uom")):
+		yield
+		return
+
+	key = hashlib.sha256(f"shopify-order:{frappe.local.site}:{store.name}:{order['id']}".encode()).hexdigest()
+	if frappe.db.sql("SELECT GET_LOCK(%s, 60)", (key,))[0][0] != 1:
+		frappe.throw(_("Another event is processing this Shopify order. Retry the event."))
+	try:
+		# Store lookup can open a repeatable-read snapshot before the preceding event commits.
+		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- start the order job with current committed data
+		yield
+	finally:
+		frappe.db.sql("SELECT RELEASE_LOCK(%s)", (key,))
+
+
 def _process_order(order: dict, store, request_id: str | None = None) -> str | None:
+	with _pack_order_lock(order, store):
+		return _import_order(order, store, request_id)
+
+
+def _import_order(order: dict, store, request_id: str | None = None) -> str | None:
 	"""
 	Core order sync logic - creates Sales Order from Shopify order data.
 
@@ -64,10 +90,13 @@ def _process_order(order: dict, store, request_id: str | None = None) -> str | N
 		logger.info("Skipping cancelled Shopify order: %s", order.get("id"))
 		return None
 
-	# Check for duplicate
-	if frappe.db.get_value(
-		"Sales Order", filters={"shopify_order_id": cstr(order.get("id")), "docstatus": ["!=", 2]}
-	):
+	# A replay of an old create event must not re-open a cancelled pack order.
+	filters = {"shopify_order_id": cstr(order.get("id"))}
+	if cint(store.get("use_variant_selling_uom")):
+		filters["shopify_store"] = store.name
+	else:
+		filters["docstatus"] = ["!=", 2]
+	if frappe.db.get_value("Sales Order", filters):
 		logger.info("Order already exists, skipping: %s", order.get("id"))
 		return None
 
@@ -229,7 +258,7 @@ def sync_sales_order(payload: dict, request_id: str | None = None, shopify_store
 	)
 
 	# Check for duplicate first
-	if frappe.db.get_value(
+	if not cint(store.get("use_variant_selling_uom")) and frappe.db.get_value(
 		"Sales Order", filters={"shopify_order_id": cstr(payload["id"]), "docstatus": ["!=", 2]}
 	):
 		logger.warning(
@@ -289,6 +318,12 @@ def sync_sales_order(payload: dict, request_id: str | None = None, shopify_store
 
 
 def process_paid_order(payload: dict, request_id: str | None = None, shopify_store: str | None = None):
+	store = frappe.get_doc("Shopify Store", shopify_store)
+	with _pack_order_lock(payload, store):
+		return _process_paid_order(payload, request_id, store)
+
+
+def _process_paid_order(payload, request_id, store):
 	"""
 	Webhook handler for orders/paid event.
 
@@ -304,6 +339,7 @@ def process_paid_order(payload: dict, request_id: str | None = None, shopify_sto
 		shopify_store: Shopify Store name
 	"""
 	logger = get_logger()
+	shopify_store = store.name
 
 	frappe.flags.request_id = request_id
 
@@ -332,7 +368,6 @@ def process_paid_order(payload: dict, request_id: str | None = None, shopify_sto
 		order.get("currency"),
 	)
 
-	store = frappe.get_doc("Shopify Store", shopify_store)
 	logger.info(
 		"[orders/paid] Store settings - auto_submit: %s, auto_invoice: %s, auto_payment: %s",
 		store.auto_submit_sales_order,
@@ -342,9 +377,25 @@ def process_paid_order(payload: dict, request_id: str | None = None, shopify_sto
 
 	try:
 		# Find existing Sales Order
-		so_name = frappe.db.get_value("Sales Order", {"shopify_order_id": cstr(order["id"])})
+		filters = {"shopify_order_id": cstr(order["id"])}
+		pack_store = cint(store.get("use_variant_selling_uom"))
+		if pack_store:
+			filters["shopify_store"] = store.name
+		so_name = frappe.db.get_value("Sales Order", filters)
 
 		if not so_name:
+			if pack_store and cint(store.get("enable_webhook_orders_create")):
+				# Shopify can deliver the paid snapshot before the create event.
+				so_name = _import_order(order, store, request_id)
+				if so_name:
+					create_shopify_log(
+						status="Success",
+						message=f"Created Sales Order {so_name} from the paid event",
+						shopify_store=store.name,
+						reference_doctype="Sales Order",
+						reference_name=so_name,
+					)
+				return
 			logger.warning(
 				"[orders/paid] Sales Order not found for Shopify order %s, skipping",
 				order["id"],
@@ -357,6 +408,8 @@ def process_paid_order(payload: dict, request_id: str | None = None, shopify_sto
 			return
 
 		so = frappe.get_doc("Sales Order", so_name)
+		if pack_store and (so.docstatus == 2 or so.shopify_financial_status in ("voided", "refunded")):
+			return
 		logger.info(
 			"[orders/paid] Found Sales Order %s - docstatus: %s, per_billed: %s",
 			so.name,
@@ -432,6 +485,12 @@ def process_paid_order(payload: dict, request_id: str | None = None, shopify_sto
 
 
 def cancel_order(payload: dict, request_id: str | None = None, shopify_store: str | None = None):
+	store = frappe.get_doc("Shopify Store", shopify_store)
+	with _pack_order_lock(payload, store):
+		return _cancel_order(payload, request_id, store)
+
+
+def _cancel_order(payload, request_id, store):
 	"""
 	Webhook handler for orders/cancelled event.
 
@@ -443,6 +502,7 @@ def cancel_order(payload: dict, request_id: str | None = None, shopify_store: st
 		shopify_store: Shopify Store name
 	"""
 	logger = get_logger()
+	shopify_store = store.name
 	# Set user context for permission checks (webhook runs as Guest)
 	if frappe.session.user == "Guest":
 		frappe.set_user(
@@ -473,7 +533,10 @@ def cancel_order(payload: dict, request_id: str | None = None, shopify_store: st
 		order_id = order["id"]
 		order_status = order.get("financial_status", "cancelled")
 
-		so_name = frappe.db.get_value("Sales Order", {"shopify_order_id": cstr(order_id)})
+		filters = {"shopify_order_id": cstr(order_id)}
+		if cint(store.get("use_variant_selling_uom")):
+			filters["shopify_store"] = store.name
+		so_name = frappe.db.get_value("Sales Order", filters)
 
 		if not so_name:
 			logger.warning(
@@ -495,8 +558,8 @@ def cancel_order(payload: dict, request_id: str | None = None, shopify_store: st
 		)
 
 		# Check for linked documents
-		sales_invoice = frappe.db.get_value("Sales Invoice", {"shopify_order_id": cstr(order_id)})
-		delivery_notes = frappe.db.get_list("Delivery Note", filters={"shopify_order_id": cstr(order_id)})
+		sales_invoice = frappe.db.get_value("Sales Invoice", filters)
+		delivery_notes = frappe.db.get_list("Delivery Note", filters=filters)
 
 		logger.info(
 			"[orders/cancelled] Linked documents - SI: %s, DN count: %s",
@@ -1366,10 +1429,12 @@ def _get_order_items(order: dict, store, reserve_stock: bool = False) -> list:
 	line_items = order.get("line_items", [])
 	taxes_inclusive = order.get("taxes_included", False)
 	delivery_date = getdate(order.get("created_at")) or nowdate()
+	packs = _get_variant_packs(line_items, store) if cint(store.get("use_variant_selling_uom")) else None
 
 	for line_item in line_items:
 		sku = cstr(line_item.get("sku")).strip()
-		item_code = _resolve_order_item_code(line_item, store)
+		pack = packs[cstr(line_item["variant_id"])] if packs is not None else None
+		item_code = pack.item_code if pack else _resolve_order_item_code(line_item, store)
 
 		if not item_code:
 			identifier = sku or cstr(line_item.get("variant_id") or line_item.get("product_id"))
@@ -1401,6 +1466,10 @@ def _get_order_items(order: dict, store, reserve_stock: bool = False) -> list:
 			"shopify_line_item_id": cstr(line_item.get("id")),
 			"reserve_stock": cint(reserve_stock),
 		}
+		if pack:
+			item.update(
+				uom=pack.selling_uom, stock_uom=pack.stock_uom, conversion_factor=pack.conversion_factor
+			)
 		source_price = line_item.get("price")
 		original_price = Decimal(str(source_price)) if source_price not in (None, "") else None
 		if original_price == 0:
@@ -1419,6 +1488,67 @@ def _get_order_items(order: dict, store, reserve_stock: bool = False) -> list:
 		items.append(item)
 
 	return items
+
+
+def _get_variant_packs(line_items: list[dict], store) -> dict:
+	"""Resolve the entire order before creating any sales rows."""
+	if not line_items:
+		return {}
+
+	variant_ids = {cstr(line.get("variant_id")) for line in line_items}
+	if "" in variant_ids:
+		raise ValueError(f"An order line has no Shopify variant ID for store '{store.name}'.")
+
+	line_ids = {cstr(line.get("id")) for line in line_items}
+	if "" in line_ids or len(line_ids) != len(line_items):
+		raise ValueError(f"Missing or duplicate Shopify order line ID for store '{store.name}'.")
+
+	rows = frappe.db.sql(
+		"""
+		SELECT link.shopify_variant_id, link.shopify_product_id, link.selling_uom,
+		       item.name AS item_code, item.stock_uom, item.disabled, units.conversion_factor
+		FROM `tabItem Shopify Store` link
+		JOIN `tabItem` item ON item.name = link.parent
+		LEFT JOIN `tabUOM Conversion Detail` units
+		  ON units.parent = item.name AND units.parenttype = 'Item'
+		  AND units.parentfield = 'uoms' AND units.uom = link.selling_uom
+		WHERE link.parenttype = 'Item' AND link.parentfield = 'shopify_stores'
+		  AND link.shopify_store = %(store)s AND link.enabled = 1
+		  AND link.shopify_variant_id IN %(variants)s
+		""",
+		{"store": store.name, "variants": tuple(variant_ids)},
+		as_dict=True,
+	)
+	packs = {}
+	for row in rows:
+		variant_id = row.shopify_variant_id
+		if variant_id in packs:
+			raise ValueError(
+				f"Ambiguous Item or selling UOM for Shopify variant '{variant_id}' in '{store.name}'."
+			)
+		if row.disabled:
+			raise ValueError(
+				f"Shopify variant '{variant_id}' in '{store.name}' links to disabled Item '{row.item_code}'."
+			)
+		if not valid_pack_factor(row.conversion_factor, row.selling_uom, row.stock_uom):
+			raise ValueError(
+				f"Set a valid selling UOM and conversion factor on Item '{row.item_code}' "
+				f"for Shopify variant '{variant_id}' in '{store.name}'."
+			)
+		packs[variant_id] = row
+
+	for line in line_items:
+		variant_id = cstr(line["variant_id"])
+		if variant_id not in packs:
+			raise ValueError(
+				f"Map Shopify variant '{variant_id}' to an Item and selling UOM in store '{store.name}'."
+			)
+		product_id = packs[variant_id].shopify_product_id
+		if not product_id or (line.get("product_id") and cstr(line["product_id"]) != product_id):
+			raise ValueError(
+				f"Check the product ID on the mapping for Shopify variant '{variant_id}' in '{store.name}'."
+			)
+	return packs
 
 
 def _resolve_order_item_code(line_item: dict, store) -> str | None:
@@ -1625,9 +1755,10 @@ def _create_sales_invoice(so, order: dict, store) -> "Document | None":
 	from erpnext.selling.doctype.sales_order.sales_order import make_sales_invoice
 
 	# Check if invoice already exists
-	if frappe.db.get_value(
-		"Sales Invoice", {"shopify_order_id": cstr(order.get("id")), "docstatus": ["!=", 2]}
-	):
+	filters = {"shopify_order_id": cstr(order.get("id")), "docstatus": ["!=", 2]}
+	if cint(store.get("use_variant_selling_uom")):
+		filters["shopify_store"] = store.name
+	if frappe.db.get_value("Sales Invoice", filters):
 		return None
 
 	# SO must be submitted and not billed

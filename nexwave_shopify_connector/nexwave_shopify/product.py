@@ -22,6 +22,10 @@ from nexwave_shopify_connector.nexwave_shopify.utils import (
 	get_eligible_stores_for_item,
 	get_item_shopify_store_row,
 )
+from nexwave_shopify_connector.nexwave_shopify.variant_mapping import (
+	lock_catalogue_store_mode,
+	stores_using_variant_uoms,
+)
 from nexwave_shopify_connector.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -63,6 +67,8 @@ def sync_item_to_shopify(doc, method=None):
 		return
 
 	for store in eligible_stores:
+		if store.get("use_variant_selling_uom"):
+			continue
 		# Check if store has update_shopify_on_item_update enabled
 		if method == "on_update" and not store.update_shopify_on_item_update:
 			continue
@@ -120,7 +126,7 @@ def sync_item_price_to_shopify(doc, method=None):
 	# enabled rows) and iterate over that unified list to enqueue sync_item_to_store
 	# for each eligible store so filter-based eligibilities are included.
 	# Check if item is linked to any of these stores
-	for store_name in stores:
+	for store_name in sorted(set(stores) - stores_using_variant_uoms(stores)):
 		# Check if item has this store enabled
 		has_store = frappe.db.exists(
 			"Item Shopify Store", {"parent": item_code, "shopify_store": store_name, "enabled": 1}
@@ -136,7 +142,7 @@ def sync_item_price_to_shopify(doc, method=None):
 			)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def manual_sync_item_to_shopify(item_code: str):
 	"""
 	Manually trigger sync of item to all configured Shopify stores.
@@ -151,23 +157,22 @@ def manual_sync_item_to_shopify(item_code: str):
 	if not item.shopify_stores:
 		frappe.throw(_("No Shopify stores configured for this item"))
 
-	queued_count = 0
-	for store_row in item.shopify_stores:
-		if store_row.enabled:
-			frappe.enqueue(
-				"nexwave_shopify_connector.nexwave_shopify.product.sync_item_to_store",
-				queue="short",
-				timeout=300,
-				item_code=item_code,
-				store_name=store_row.shopify_store,
-				force=True,  # Skip change detection for manual sync
-			)
-			queued_count += 1
-
-	if queued_count == 0:
+	all_stores = {row.shopify_store for row in item.shopify_stores if row.enabled}
+	if not all_stores:
 		frappe.throw(_("No enabled Shopify stores found for this item"))
-
-	return {"success": True, "queued_count": queued_count}
+	stores = all_stores - stores_using_variant_uoms(all_stores)
+	if not stores:
+		frappe.throw(_("Shopify manages the product catalogue for this Item's linked stores."))
+	for store_name in sorted(stores):
+		frappe.enqueue(
+			"nexwave_shopify_connector.nexwave_shopify.product.sync_item_to_store",
+			queue="short",
+			timeout=300,
+			item_code=item_code,
+			store_name=store_name,
+			force=True,
+		)
+	return {"success": True, "queued_count": len(stores)}
 
 
 def sync_item_to_store(item_code: str, store_name: str, force: bool = False):
@@ -184,6 +189,8 @@ def sync_item_to_store(item_code: str, store_name: str, force: bool = False):
 	item = frappe.get_doc("Item", item_code)
 	store = frappe.get_doc("Shopify Store", store_name)
 
+	if store.get("use_variant_selling_uom"):
+		return
 	if not store.enabled or not store.enable_item_sync:
 		logger.error("Store %s is not enabled or item sync is not enabled", store_name)
 		return
@@ -444,6 +451,9 @@ def _update_item_shopify_store_row(item, store, product, sync_hash: str, image_h
 		sync_hash: Current sync hash
 		image_hash: Current image hash (optional)
 	"""
+	# A catalogue request can finish after the store has switched to explicit variant links.
+	if lock_catalogue_store_mode(store.name):
+		return
 	logger = get_logger()
 	store_row = get_item_shopify_store_row(item, store)
 
@@ -1025,6 +1035,8 @@ def sync_items_to_store(store_name: str):
 	logger.info("Syncing all items to Shopify store: %s", store_name)
 	store: ShopifyStore = frappe.get_doc("Shopify Store", store_name)
 
+	if store.get("use_variant_selling_uom"):
+		frappe.throw(_("Shopify manages the product catalogue for this store."))
 	if not store.enabled or not store.enable_item_sync:
 		logger.error("Shopify store: %s is not enabled or item sync is not enabled", store_name)
 		frappe.throw(_("Item sync is not enabled for this store"))

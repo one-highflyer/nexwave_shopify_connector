@@ -1,12 +1,14 @@
 # Copyright (c) 2024, HighFlyer and contributors
 # For license information, please see license.txt
 
+import hashlib
 import math
 import re
 import time
 import uuid
 from collections import Counter
 from decimal import Decimal
+from functools import wraps
 from typing import TYPE_CHECKING
 
 import frappe
@@ -26,6 +28,7 @@ from nexwave_shopify_connector.nexwave_shopify.inventory_graphql import (
 	set_inventory_batch,
 )
 from nexwave_shopify_connector.nexwave_shopify.utils import create_shopify_log
+from nexwave_shopify_connector.nexwave_shopify.variant_mapping import valid_pack_factor
 from nexwave_shopify_connector.utils.logger import get_logger
 
 if TYPE_CHECKING:
@@ -140,6 +143,7 @@ def _clear_successful_pending_inventory_sync(
 	quantities_by_location: dict[str, list[dict]],
 	succeeded: Counter[str],
 	failed_item_codes: set[str],
+	skipped_items: list[dict] | None = None,
 ) -> None:
 	"""Clear snapshot pending rows only after every sibling target succeeds.
 
@@ -151,8 +155,17 @@ def _clear_successful_pending_inventory_sync(
 		return
 
 	resolved_by_row = {item["item_shopify_store_name"]: item for item in resolved_items}
+	order_only = {
+		row["item_shopify_store_name"]
+		for row in skipped_items or []
+		if "pack_factor" in row and row.get("_skip_reason") in ("not_tracked", "order_only")
+	}
 	rows_by_item: dict[str, list[dict]] = {}
 	for item in snapshot_items:
+		if item["item_shopify_store_name"] in order_only:
+			if item.get("inventory_sync_pending"):
+				_clear_pending_row(store_name, item, item.get("shopify_inventory_item_id"))
+			continue
 		rows_by_item.setdefault(item["item_code"], []).append(item)
 
 	prepared_targets: dict[str, set[tuple[str, str]]] = {}
@@ -182,25 +195,56 @@ def _clear_successful_pending_inventory_sync(
 
 		for row in pending_rows:
 			resolved_row = resolved_by_row[row["item_shopify_store_name"]]
-			filters = {
-				"name": row["item_shopify_store_name"],
-				"parent": item_code,
-				"parenttype": "Item",
-				"parentfield": "shopify_stores",
-				"shopify_store": store_name,
-				"enabled": 1,
-				"inventory_sync_pending": 1,
-				"shopify_variant_id": row["shopify_variant_id"],
-				"shopify_product_id": row.get("shopify_product_id"),
-				"shopify_inventory_item_id": resolved_row["shopify_inventory_item_id"],
-				"shopify_sku": row.get("shopify_sku"),
-				"modified": row["mapping_modified"],
-			}
-			frappe.db.set_value(
-				"Item Shopify Store", filters, "inventory_sync_pending", 0, update_modified=False
+			_clear_pending_row(store_name, row, resolved_row["shopify_inventory_item_id"])
+
+
+def _clear_pending_row(store_name, row, inventory_id):
+	filters = {
+		"name": row["item_shopify_store_name"],
+		"parent": row["item_code"],
+		"parenttype": "Item",
+		"parentfield": "shopify_stores",
+		"shopify_store": store_name,
+		"enabled": 1,
+		"inventory_sync_pending": 1,
+		"shopify_variant_id": row["shopify_variant_id"],
+		"shopify_product_id": row.get("shopify_product_id"),
+		"shopify_inventory_item_id": inventory_id,
+		"shopify_sku": row.get("shopify_sku"),
+		"modified": row["mapping_modified"],
+	}
+	frappe.db.set_value("Item Shopify Store", filters, "inventory_sync_pending", 0, update_modified=False)
+
+
+def _serialize_pack_inventory(job):
+	"""Keep one strict-store writer from reading a balance until its predecessor has finished sending."""
+
+	@wraps(job)
+	def run(store_name, *args, **kwargs):
+		if not frappe.db.get_value("Shopify Store", store_name, "use_variant_selling_uom", ignore=True):
+			return job(store_name, *args, **kwargs)
+
+		key = hashlib.sha256(f"shopify-inventory:{frappe.local.site}:{store_name}".encode()).hexdigest()
+		# A connection-scoped advisory lock survives the job's phased commits. Nested
+		# changed-bin jobs can acquire it recursively on the same MariaDB connection.
+		if frappe.db.sql("SELECT GET_LOCK(%s, 30)", (key,))[0][0] != 1:
+			frappe.throw(
+				_("Another pack inventory sync is running for {0}. Retry this sync.").format(store_name)
 			)
+		try:
+			# At this job boundary, discard the repeatable-read snapshot opened before
+			# waiting for the lock. A delayed job must calculate from current stock.
+			frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- start a fresh inventory job snapshot
+			result = job(store_name, *args, **kwargs)
+			frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- publish acknowledgments before releasing the store lock
+			return result
+		finally:
+			frappe.db.sql("SELECT RELEASE_LOCK(%s)", (key,))
+
+	return run
 
 
+@_serialize_pack_inventory
 def sync_store_inventory(store_name: str, force: bool = False):
 	"""
 	Sync inventory for all items linked to a specific store.
@@ -260,7 +304,9 @@ def sync_store_inventory(store_name: str, force: bool = False):
 		return
 
 	# Get all items with Shopify product/variant IDs for this store
-	items_to_sync = get_items_with_shopify_ids(store_name)
+	items_to_sync = get_items_with_shopify_ids(
+		store_name, pack_mode=bool(store.get("use_variant_selling_uom"))
+	)
 
 	if not items_to_sync:
 		logger.warning("No items to sync for Shopify store: %s", store_name)
@@ -409,18 +455,24 @@ def sync_store_inventory(store_name: str, force: bool = False):
 			quantities_by_location,
 			succeeded,
 			failed_item_codes,
+			skipped_backfill,
 		)
 
 		# A full run also establishes the Changed Bins cursor. Keep failed targets
 		# in the next scan, and do not skip changes made while this run executes.
-		if total_sync > 0 and total_error == 0:
+		order_only_run = (
+			bool(store.get("use_variant_selling_uom"))
+			and len(skipped_backfill) == len(snapshot_items)
+			and all(row.get("_skip_reason") in ("not_tracked", "order_only") for row in skipped_backfill)
+		)
+		if (total_sync > 0 or order_only_run) and total_error == 0:
 			frappe.db.set_value("Shopify Store", store_name, "last_inventory_sync", scan_started_at)
 			frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- background sync job: phased commit
 
 		# Determine overall status
 		if total_error > 0 and total_sync == 0:
 			status = "Error"  # Complete failure
-		elif total_sync == 0 and total_skip > 0:
+		elif total_sync == 0 and total_skip > 0 and not order_only_run:
 			# Zero-progress run: no errors but nothing was actually pushed.
 			# Could be a legitimate state (all items untracked) or config
 			# drift (e.g., mass variant deletion). Surface as Warning so
@@ -460,6 +512,7 @@ def sync_store_inventory(store_name: str, force: bool = False):
 		)
 
 
+@_serialize_pack_inventory
 def sync_changed_bin_inventory(store_name: str, force: bool = False):
 	"""
 	Sync only items with changed stock Bin rows or recently synced Shopify mappings.
@@ -563,6 +616,7 @@ def sync_changed_bin_inventory(store_name: str, force: bool = False):
 	)
 
 
+@_serialize_pack_inventory
 def sync_items_inventory(
 	store_name: str,
 	item_codes: list[str] | tuple[str, ...] | set[str],
@@ -619,7 +673,10 @@ def sync_items_inventory(
 			stats["errors"] = len(item_codes)
 			return stats
 
-		store_items = get_items_with_shopify_ids(store_name)
+		pack_mode = bool(store.get("use_variant_selling_uom"))
+		store_items = get_items_with_shopify_ids(
+			store_name, item_codes if pack_mode else None, pack_mode=pack_mode
+		)
 		if not store_items:
 			return stats
 
@@ -746,6 +803,7 @@ def sync_items_inventory(
 			quantities_by_location,
 			succeeded,
 			failed_item_codes,
+			skipped_backfill,
 		)
 
 	except Exception as e:
@@ -785,6 +843,7 @@ def _get_changed_inventory_item_codes(
 
 	params = {
 		"store_name": store.name,
+		"pack_mode": bool(store.get("use_variant_selling_uom")),
 		"warehouses": warehouses,
 		"since": since,
 		"until": until,
@@ -797,8 +856,7 @@ def _get_changed_inventory_item_codes(
 		JOIN `tabBin` bin ON bin.item_code = iss.parent
 		WHERE iss.shopify_store = %(store_name)s
 		  AND iss.enabled = 1
-		  AND iss.shopify_variant_id IS NOT NULL
-		  AND iss.shopify_variant_id != ''
+		  AND (%(pack_mode)s OR NULLIF(iss.shopify_variant_id, '') IS NOT NULL)
 		  AND item.disabled = 0
 		  AND bin.warehouse IN %(warehouses)s
 		  AND bin.modified > %(since)s
@@ -814,8 +872,7 @@ def _get_changed_inventory_item_codes(
 		JOIN `tabItem` item ON item.name = iss.parent
 		WHERE iss.shopify_store = %(store_name)s
 		  AND iss.enabled = 1
-		  AND iss.shopify_variant_id IS NOT NULL
-		  AND iss.shopify_variant_id != ''
+		  AND (%(pack_mode)s OR NULLIF(iss.shopify_variant_id, '') IS NOT NULL)
 		  AND item.disabled = 0
 		  AND iss.last_sync_at IS NOT NULL
 		  AND iss.last_sync_at > %(since)s
@@ -831,8 +888,7 @@ def _get_changed_inventory_item_codes(
 		JOIN `tabItem` item ON item.name = iss.parent
 		WHERE iss.shopify_store = %(store_name)s
 		  AND iss.enabled = 1
-		  AND iss.shopify_variant_id IS NOT NULL
-		  AND iss.shopify_variant_id != ''
+		  AND (%(pack_mode)s OR NULLIF(iss.shopify_variant_id, '') IS NOT NULL)
 		  AND item.disabled = 0
 		  AND iss.inventory_sync_pending = 1
 		""",
@@ -850,8 +906,7 @@ def _get_changed_inventory_item_codes(
 		JOIN `tabProduct Bundle` bundle ON bundle.new_item_code = iss.parent
 		WHERE iss.shopify_store = %(store_name)s
 		  AND iss.enabled = 1
-		  AND iss.shopify_variant_id IS NOT NULL
-		  AND iss.shopify_variant_id != ''
+		  AND (%(pack_mode)s OR NULLIF(iss.shopify_variant_id, '') IS NOT NULL)
 		  AND item.disabled = 0
 		  AND bundle.disabled = 0
 		""",
@@ -879,9 +934,10 @@ class _InventoryBatchRecovery:
 		for row in rows:
 			by_variant.setdefault(str(row["shopify_variant_id"]), []).append(row)
 		lookup = {}
+		options = {"include_product": True} if rows and "pack_factor" in rows[0] else {}
 		try:
 			for variant_ids in _chunked(list(by_variant), NODES_BATCH_SIZE):
-				lookup.update(fetch_inventory_item_ids(variant_ids, logger=self.logger))
+				lookup.update(fetch_inventory_item_ids(variant_ids, logger=self.logger, **options))
 		except ShopifyGraphQLError as error:
 			for inventory_id in inventory_ids:
 				self.blocked_ids[inventory_id] = f"Inventory ID refresh failed: {error}"
@@ -896,6 +952,8 @@ class _InventoryBatchRecovery:
 				if _cache_inventory_item_id(row, self.store_name, None, logger=self.logger):
 					row["shopify_inventory_item_id"] = None
 				self.blocked_ids[old_id] = "Shopify variant no longer exists; review the item mapping"
+			elif problem := _pack_product_error(row, info):
+				self.blocked_ids[old_id] = problem
 			elif not info.get("tracked") or not new_id:
 				if _cache_inventory_item_id(row, self.store_name, None, logger=self.logger):
 					row["shopify_inventory_item_id"] = None
@@ -935,6 +993,76 @@ class _InventoryBatchRecovery:
 					)
 
 	def execute(self, chunk, **kwargs):
+		if not self.items or "pack_factor" not in self.items[0]:
+			return self._execute(chunk, **kwargs)
+
+		# Stock changes mark the affected links pending in the same transaction as
+		# the Bin or reservation. Check their current versions before the mutation.
+		# Hold locks only on this batch while Shopify processes it.
+		ids = {q["inventory_item_id"] for q in chunk}
+		snapshots = [row for row in self.items if row["shopify_inventory_item_id"] in ids]
+		rows = self._lock_pack_rows(snapshots) if snapshots else []
+		current = {row.name: row for row in rows}
+		ready = set()
+		for snapshot in snapshots:
+			row = current.get(snapshot["item_shopify_store_name"])
+			if (
+				row
+				and row.parent == snapshot["item_code"]
+				and row.modified == snapshot["mapping_modified"]
+				and all(
+					row[k] == snapshot[k]
+					for k in (
+						"shopify_product_id",
+						"shopify_variant_id",
+						"shopify_inventory_item_id",
+						"selling_uom",
+					)
+				)
+			):
+				ready.add(row.shopify_inventory_item_id)
+
+		active = [q for q in chunk if q["inventory_item_id"] in ready]
+		stale = [
+			(q["item_code"], "Stock or variant mapping changed during sync; recalculate the packs")
+			for q in chunk
+			if q["inventory_item_id"] not in ready
+		]
+		try:
+			result = self._execute(active, **kwargs) if active else BatchResult()
+		except Exception:
+			frappe.db.rollback()
+			raise
+		result.failed.extend(stale)
+		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- release batch locks before the next network call
+		return result
+
+	def _lock_pack_rows(self, snapshots):
+		query = """
+			SELECT name, parent, modified, shopify_product_id, shopify_variant_id,
+			       shopify_inventory_item_id, selling_uom
+			FROM `tabItem Shopify Store`
+			WHERE name IN %(names)s AND shopify_store = %(store)s
+			  AND enabled = 1 AND exclude_from_inventory_sync = 0
+			  AND parenttype = 'Item' AND parentfield = 'shopify_stores'
+			ORDER BY name FOR UPDATE
+		"""
+		params = {
+			"names": tuple(row["item_shopify_store_name"] for row in snapshots),
+			"store": self.store_name,
+		}
+		# Inventory lookup can take several seconds. Start a current transaction before
+		# locking; preserve the earlier snapshot in memory to detect intervening writes.
+		frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- start the inventory batch lock phase
+		try:
+			return frappe.db.sql(query, params, as_dict=True)
+		except frappe.QueryDeadlockError:
+			# With InnoDB snapshot isolation, a mapping changed by another writer
+			# during lock acquisition can raise error 1020. Retry before sending.
+			frappe.db.rollback()
+			return frappe.db.sql(query, params, as_dict=True)
+
+	def _execute(self, chunk, **kwargs):
 		blocked = [
 			(q["item_code"], self.blocked_ids[str(q["inventory_item_id"])])
 			for q in chunk
@@ -1263,16 +1391,41 @@ def _resolve_inventory_item_ids(
 	"""
 	has_cache: list[dict] = []
 	needs_lookup: list[dict] = []
+	skipped: list[dict] = []
+	errored: list[dict] = []
 	item_codes_requiring_recheck = _get_item_codes_requiring_inventory_cache_recheck(items)
 	for item in items:
 		item_code = str(item.get("item_code") or "")
-		if item.get("shopify_inventory_item_id") and item_code not in item_codes_requiring_recheck:
+		if "pack_factor" in item:
+			if not item.get("shopify_variant_id"):
+				errored.append({**item, "_error_reason": f"Missing Shopify variant ID for Item {item_code}"})
+			elif item["mapping_count"] != 1:
+				errored.append(
+					{
+						**item,
+						"_error_reason": f"Multiple enabled links for variant {item['shopify_variant_id']}",
+					}
+				)
+			elif not item.get("shopify_product_id"):
+				errored.append(
+					{**item, "_error_reason": f"Missing product ID for variant {item['shopify_variant_id']}"}
+				)
+			elif item["exclude_from_inventory_sync"]:
+				skipped.append({**item, "_skip_reason": "order_only"})
+			elif not valid_pack_factor(item["pack_factor"], item["selling_uom"], item["stock_uom"]):
+				errored.append(
+					{
+						**item,
+						"_error_reason": f"Variant {item['shopify_variant_id']} requires a valid selling UOM conversion on Item {item_code}",
+					}
+				)
+			else:
+				# A cached ID does not indicate whether Shopify still tracks stock.
+				needs_lookup.append(item)
+		elif item.get("shopify_inventory_item_id") and item_code not in item_codes_requiring_recheck:
 			has_cache.append(item)
 		else:
 			needs_lookup.append(item)
-
-	skipped: list[dict] = []
-	errored: list[dict] = []
 
 	if not needs_lookup:
 		return has_cache, skipped, errored
@@ -1293,9 +1446,11 @@ def _resolve_inventory_item_ids(
 
 	variant_ids = list(by_variant.keys())
 	resolved: list[dict] = []
+	options = {"include_product": True} if "pack_factor" in needs_lookup[0] else {}
 	for chunk in _chunked(variant_ids, NODES_BATCH_SIZE):
+		updated_pack_cache = False
 		try:
-			lookup_result = fetch_inventory_item_ids(chunk, logger=logger)
+			lookup_result = fetch_inventory_item_ids(chunk, logger=logger, **options)
 		except ShopifyGraphQLError as e:
 			logger.error(
 				"Failed to fetch inventory_item_ids for %s variants in store %s: %s",
@@ -1327,6 +1482,10 @@ def _resolve_inventory_item_ids(
 					)
 					skipped.append({**item, "_skip_reason": "variant_not_found"})
 				continue
+			# A selling-UOM link has exactly one enabled owner per store and variant.
+			if problem := _pack_product_error(variant_items[0], info):
+				errored.append({**variant_items[0], "_error_reason": problem})
+				continue
 			tracked = info.get("tracked", False)
 			inv_item_id = info.get("inventory_item_id")
 			if not tracked:
@@ -1350,15 +1509,30 @@ def _resolve_inventory_item_ids(
 
 			for item in variant_items:
 				# Cache the inventory_item_id back to the DB for next time
-				if not _cache_inventory_item_id(item, store_name, str(inv_item_id), logger=logger):
-					errored.append({**item, "_error_reason": "Mapping changed during inventory lookup"})
-					continue
+				pack_link = "pack_factor" in item
+				if not pack_link or item.get("shopify_inventory_item_id") != str(inv_item_id):
+					if not _cache_inventory_item_id(item, store_name, str(inv_item_id), logger=logger):
+						errored.append({**item, "_error_reason": "Mapping changed during inventory lookup"})
+						continue
+					updated_pack_cache |= pack_link
 
 				enriched = dict(item)
 				enriched["shopify_inventory_item_id"] = str(inv_item_id)
 				resolved.append(enriched)
+		if updated_pack_cache:
+			# Exact mapping versions are checked again in each outgoing pack batch.
+			frappe.db.commit()  # nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- release lookup chunk locks before further network I/O
 
 	return has_cache + resolved, skipped, errored
+
+
+def _pack_product_error(row, info):
+	if "pack_factor" not in row or row["shopify_product_id"] == info.get("product_id"):
+		return None
+	return (
+		f"Variant {row['shopify_variant_id']} belongs to Shopify product "
+		f"{info.get('product_id') or '(unknown)'}, but its Item mapping specifies {row['shopify_product_id']}"
+	)
 
 
 def _get_item_codes_requiring_inventory_cache_recheck(items: list[dict]) -> set[str]:
@@ -1450,7 +1624,10 @@ def _prepare_inventory_quantities(
 			raw_qty = qty_by_pair.get((item_code, warehouse), 0)
 			if raw_qty is None:
 				continue
-			qty = max(int(raw_qty), 0)
+			if "pack_factor" in item:
+				qty = int(max(Decimal(str(raw_qty)), 0) // Decimal(str(item["pack_factor"])))
+			else:
+				qty = max(int(raw_qty), 0)
 			entry = {
 				"item_code": item_code,
 				"inventory_item_id": inv_item_id,
@@ -1563,66 +1740,53 @@ def _init_shopify_api_versions(api_version: str) -> None:
 def get_items_with_shopify_ids(
 	store_name: str,
 	item_codes: list[str] | tuple[str, ...] | set[str] | None = None,
+	*,
+	pack_mode: bool = False,
 ) -> list[dict]:
-	"""
-	Get all items that have Shopify product/variant IDs for this store.
-
-	Args:
-		store_name: Shopify Store name
-		item_codes: Optional item code filter
-
-	Returns:
-		List of dicts with item_code, shopify_product_id, shopify_variant_id,
-		shopify_inventory_item_id
-	"""
-	params = {"store_name": store_name}
-	if item_codes is None:
-		query = """
-			SELECT
-				iss.name as item_shopify_store_name,
-				iss.parent as item_code,
-				iss.shopify_product_id,
-				iss.shopify_variant_id,
-				iss.shopify_inventory_item_id,
-				iss.shopify_sku,
-				iss.inventory_sync_pending,
-				iss.modified AS mapping_modified
+	"""Read the inventory mappings. Strict mode counts variant owners across the store before filtering."""
+	codes = tuple(sorted({code for code in item_codes or () if code}))
+	if item_codes is not None and not codes:
+		return []
+	# An unrestricted scan still needs a valid IN operand in each parameterized query.
+	params = {"store": store_name, "all_items": item_codes is None, "codes": codes or ("",)}
+	if not pack_mode:
+		return frappe.db.sql(
+			"""
+			SELECT iss.name AS item_shopify_store_name, iss.parent AS item_code,
+				iss.shopify_product_id, iss.shopify_variant_id, iss.shopify_inventory_item_id,
+				iss.shopify_sku, iss.inventory_sync_pending, iss.modified AS mapping_modified
 			FROM `tabItem Shopify Store` iss
 			JOIN `tabItem` item ON item.name = iss.parent
-			WHERE
-				iss.shopify_store = %(store_name)s
-				AND iss.enabled = 1
-				AND iss.shopify_variant_id IS NOT NULL
-				AND iss.shopify_variant_id != ''
-				AND item.disabled = 0
+			WHERE iss.shopify_store = %(store)s AND iss.enabled = 1 AND item.disabled = 0
+				AND NULLIF(iss.shopify_variant_id, '') IS NOT NULL
+				AND (%(all_items)s OR iss.parent IN %(codes)s)
+			""",
+			params,
+			as_dict=True,
+		)
+
+	return frappe.db.sql(
 		"""
-	else:
-		item_codes = sorted({item_code for item_code in item_codes if item_code})
-		if not item_codes:
-			return []
-		params["item_codes"] = tuple(item_codes)
-		query = """
-			SELECT
-				iss.name as item_shopify_store_name,
-				iss.parent as item_code,
-				iss.shopify_product_id,
-				iss.shopify_variant_id,
-				iss.shopify_inventory_item_id,
-				iss.shopify_sku,
-				iss.inventory_sync_pending,
-				iss.modified AS mapping_modified
+		SELECT * FROM (
+			SELECT iss.name AS item_shopify_store_name, iss.parent AS item_code,
+				iss.shopify_product_id, iss.shopify_variant_id, iss.shopify_inventory_item_id,
+				iss.shopify_sku, iss.inventory_sync_pending, iss.modified AS mapping_modified,
+				iss.selling_uom, item.stock_uom, iss.exclude_from_inventory_sync,
+				COUNT(*) OVER (PARTITION BY iss.shopify_variant_id) AS mapping_count,
+				(SELECT CASE WHEN COUNT(*) = 1 THEN MIN(u.conversion_factor) END
+				 FROM `tabUOM Conversion Detail` u
+				 WHERE u.parenttype = 'Item' AND u.parentfield = 'uoms'
+				 AND u.parent = iss.parent AND u.uom = iss.selling_uom) AS pack_factor
 			FROM `tabItem Shopify Store` iss
 			JOIN `tabItem` item ON item.name = iss.parent
-			WHERE
-				iss.shopify_store = %(store_name)s
-				AND iss.enabled = 1
-				AND iss.shopify_variant_id IS NOT NULL
-				AND iss.shopify_variant_id != ''
-				AND item.disabled = 0
-				AND iss.parent IN %(item_codes)s
-		"""
-
-	return frappe.db.sql(query, params, as_dict=True)
+			WHERE iss.shopify_store = %(store)s AND iss.enabled = 1 AND item.disabled = 0
+				AND iss.parenttype = 'Item' AND iss.parentfield = 'shopify_stores'
+		) AS mappings
+		WHERE %(all_items)s OR item_code IN %(codes)s
+		""",
+		params,
+		as_dict=True,
+	)
 
 
 def get_stock_qty(
@@ -1706,6 +1870,9 @@ def sync_single_item_inventory(item_code: str, store_name: str | None = None):
 	skip_stores = frappe.conf.get("nexwave_shopify_disable_graphql_inventory_sync") or []
 
 	for store in stores:
+		if store.get("use_variant_selling_uom"):
+			sync_items_inventory(store.name, [item_code], source="single_item")
+			continue
 		if not store.enabled or not store.enable_inventory_sync:
 			# Intentionally silent: disabled stores are an expected state,
 			# not an error. No log needed.

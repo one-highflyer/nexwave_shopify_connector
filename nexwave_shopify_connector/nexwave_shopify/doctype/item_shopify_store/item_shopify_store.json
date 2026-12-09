@@ -12,6 +12,8 @@
   "shopify_variant_id",
   "shopify_inventory_item_id",
   "shopify_sku",
+  "selling_uom",
+  "exclude_from_inventory_sync",
   "column_break_2",
   "inventory_sync_pending",
   "last_sync_at",
@@ -66,6 +68,21 @@
    "label": "Shopify SKU"
   },
   {
+   "description": "Select the Item UOM for this Shopify variant. Required for stores that use variant selling UOMs.",
+   "fieldname": "selling_uom",
+   "fieldtype": "Link",
+   "label": "Selling UOM",
+   "options": "UOM",
+   "in_list_view": 1
+  },
+  {
+   "default": "0",
+   "description": "For stores that use variant selling UOMs, keep this variant available for orders and skip its stock updates.",
+   "fieldname": "exclude_from_inventory_sync",
+   "fieldtype": "Check",
+   "label": "Exclude from Inventory Sync"
+  },
+  {
    "fieldname": "column_break_2",
    "fieldtype": "Column Break"
   },
@@ -101,7 +118,7 @@
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-10-25 13:55:38.481191",
+ "modified": "2026-12-06 21:47:33.702525",
  "modified_by": "Administrator",
  "module": "NexWave Shopify",
  "name": "Item Shopify Store",

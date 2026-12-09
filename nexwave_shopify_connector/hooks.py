@@ -64,12 +64,30 @@ fixtures = [
 
 doc_events = {
 	"Item": {
-		"on_update": "nexwave_shopify_connector.nexwave_shopify.product.sync_item_to_shopify",
+		"validate": "nexwave_shopify_connector.nexwave_shopify.variant_mapping.validate_item_variant_mappings",
+		"on_update": [
+			"nexwave_shopify_connector.nexwave_shopify.product.sync_item_to_shopify",
+			"nexwave_shopify_connector.nexwave_shopify.pack_stock.on_item_change",
+		],
 		"after_insert": "nexwave_shopify_connector.nexwave_shopify.product.sync_item_to_shopify",
 	},
 	"Item Price": {
 		"on_update": "nexwave_shopify_connector.nexwave_shopify.product.sync_item_price_to_shopify",
 		"after_insert": "nexwave_shopify_connector.nexwave_shopify.product.sync_item_price_to_shopify",
+	},
+	"Sales Order": {
+		"on_change": "nexwave_shopify_connector.nexwave_shopify.pack_stock.on_order_status_change",
+		"on_submit": "nexwave_shopify_connector.nexwave_shopify.pack_stock.on_stock_change",
+		"on_update_after_submit": "nexwave_shopify_connector.nexwave_shopify.pack_stock.on_stock_change",
+		"on_cancel": "nexwave_shopify_connector.nexwave_shopify.pack_stock.on_stock_change",
+	},
+	"Stock Reservation Entry": {
+		"on_submit": "nexwave_shopify_connector.nexwave_shopify.pack_stock.on_stock_change",
+		"on_update_after_submit": "nexwave_shopify_connector.nexwave_shopify.pack_stock.on_stock_change",
+		"on_cancel": "nexwave_shopify_connector.nexwave_shopify.pack_stock.on_stock_change",
+	},
+	"Stock Ledger Entry": {
+		"on_submit": "nexwave_shopify_connector.nexwave_shopify.pack_stock.on_stock_change",
 	},
 }
 
