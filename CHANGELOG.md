@@ -1,3 +1,15 @@
+# [15.5.0](https://github.com/one-highflyer/nexwave_shopify_connector/compare/v15.4.3...v15.5.0) (2026-12-09)
+
+
+### Bug Fixes
+
+* **sync:** validate manual sync requests and use static inventory queries ([f874104](https://github.com/one-highflyer/nexwave_shopify_connector/commit/f874104255f22e322dcb7831f2612443bba68f63))
+
+
+### Features
+
+* **shopify:** support variant selling units and shared pack inventory ([1e43229](https://github.com/one-highflyer/nexwave_shopify_connector/commit/1e432297c76ecaa572b966747d2a9c0e0503f9b3))
+
 ## [15.4.3](https://github.com/one-highflyer/nexwave_shopify_connector/compare/v15.4.2...v15.4.3) (2026-12-01)
 
 
